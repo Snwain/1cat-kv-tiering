@@ -50,7 +50,7 @@ correctness**, it only costs a re-prefill. Full design:
 |---|---|
 | `setup-kv-pool.sh` | build the disk tier: RAID-0/1 or single device → ext4 (`relatime,nofail`) → fstab → mdadm persistence → cache root. Refuses root-chain devices, asks for `YES` |
 | `configure-kv-tiering.py` | idempotently set the engine profile's three KV flags (RAM tier + disk tier), with backup, schema validation, `--list`, `--restore`, `--dry-run` |
-| `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis |
+| `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis, `--doctor` full-chain self-diagnosis |
 | `install.sh` / `uninstall.sh` | watchdog systemd service install/removal (env knobs: `MOUNT`, `KV_ROOT`, `HIGH_PCT`, `LOW_PCT`, ...) |
 | `verify-kv-tier.py` | cold-vs-warm TTFT + cached-token measurement with PASS/PARTIAL/FAIL verdict |
 | `docs/` | [architecture](docs/architecture.md) · [porting](docs/porting.md) · [tuning](docs/tuning.md) · [telemetry](docs/telemetry.md) |
@@ -87,6 +87,11 @@ troubleshooting: [docs/porting.md](docs/porting.md).
 * `configure-kv-tiering.py` backs up the profile record before every write and
   validates against the product schema; `--restore` rolls back.
 * The watchdog deletes only cache blocks; the engine recomputes what it loses.
+* The watchdog never fails silently: a missing KV root puts it in monitor-only
+  mode with a loud WARN (eviction resumes automatically when the directory
+  appears), a full disk with nothing evictable gets an explicit warning, and
+  `--doctor` verifies the whole chain (mount → root → engine `root_dir` →
+  service → eviction history) with a PASS/FAIL verdict.
 * No credentials, no network calls, no telemetry leaves the machine.
 
 ## License

@@ -121,7 +121,8 @@ fails.
 | verify script 401 | `ONECAT_API_KEY` env or `--api-key` (the Studio proxy usually injects it) |
 | verify FAIL, 0% cached | engine restarted? connector/spec lines in log? `--kv-root` mounted and writable by engine user? |
 | engine won't start after config | `configure-kv-tiering.py --restore <backup>` and inspect |
-| watchdog FATAL at startup | mount missing — `findmnt /mnt/nvme-kv`; fstab entry written by setup script uses UUID + nofail |
+| watchdog FATAL at startup | mount missing — `findmnt /mnt/nvme-kv`; fstab entry written by setup script uses UUID + nofail. A *missing KV root directory* no longer kills the watchdog — it stays monitor-only and resumes eviction the moment the directory appears. |
+| disk full but nothing gets deleted | run `sudo python3 /usr/local/sbin/kv-pool-watchdog.py --doctor`. It checks mount, KV root, the engine process's `root_dir` vs the watchdog's `ROOT`, service state and eviction history, and prints a verdict with fixes. The classic cause is an engine writing KV to a directory the watchdog does not watch — set `KV_ROOT` (or the `ROOT=` unit env) to the engine's `root_dir` and reinstall. The log also gets an explicit `WARN ... MONITOR-ONLY` / no-candidates warning (with the mount's top-level listing) instead of failing silently. |
 | blocks never evicted | filesystem mounted `noatime` — remount with `relatime` |
 | churn verdict: evicting <1 h old blocks | raise HIGH_PCT or grow the RAM tier ([tuning.md](tuning.md)) |
 

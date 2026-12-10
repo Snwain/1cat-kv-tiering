@@ -16,6 +16,9 @@ Telemetry (structured JSONL, default /var/log/kv-pool-watchdog.jsonl):
 Env: MOUNT ROOT HIGH_PCT LOW_PCT LOG JLOG STATE_FILE DRY_RUN HEARTBEAT SNAP_INTERVAL
 CLI: --once   single check pass then exit (preview/testing)
      --report analyze the JSONL and print an optimization summary
+     --doctor self-diagnosis: mount, ROOT, engine root_dir match, service,
+            eviction history — run this first when "disk full but nothing
+            gets deleted"
 """
 import argparse
 import ctypes
@@ -25,6 +28,7 @@ import os
 import select
 import stat as statmod
 import struct
+import subprocess
 import sys
 import time
 
@@ -141,6 +145,33 @@ def age_buckets(ages):
 
 
 STATE = load_state()
+MONITOR_ONLY = False      # True when ROOT was missing at startup: track usage, evict nothing
+LAST_NC_WARN = 0.0        # rate-limit for the loud no-candidates warning
+NC_WARN_COOLDOWN = 300.0  # seconds between full loud warnings
+
+
+def loud_no_candidates(pct, used_gb, reason):
+    """Disk is above HIGH but ROOT holds nothing evictable — almost always a
+    ROOT/engine mismatch (engine writes KV somewhere else) or the engine not
+    writing here at all. Make it LOUD instead of an INFO line nobody reads."""
+    global LAST_NC_WARN
+    root_exists = os.path.isdir(ROOT)
+    try:
+        top = sorted(os.listdir(MOUNT))[:40]
+    except OSError as e:
+        top = ["<listdir failed: %s>" % e]
+    if time.time() - LAST_NC_WARN < NC_WARN_COOLDOWN:
+        log("WARN no_candidates_high_usage pct=%.1f%% root=%s exists=%s (repeat suppressed, full WARN every %ds)" % (
+            pct, ROOT, root_exists, int(NC_WARN_COOLDOWN)))
+        return
+    LAST_NC_WARN = time.time()
+    log("WARN no_candidates_high_usage: %.1f%% used (threshold %.0f%%) but %s has ZERO evictable files" % (
+        pct, HIGH, ROOT))
+    log("WARN root_exists=%s mount_top_level=%s" % (root_exists, top))
+    log("WARN the engine is NOT writing KV under ROOT (or writes elsewhere): run 'sudo python3 kv-pool-watchdog.py --doctor' to compare the engine's --kv-transfer-config root_dir with ROOT, point ROOT at the engine's directory, and restart the watchdog")
+    jlog("no_candidates_high_usage", pct=round(pct, 1), used_gb=round(used_gb, 2),
+         root=ROOT, root_exists=root_exists, mount_top_level=top, reason=reason,
+         hint="engine root_dir mismatch or engine not writing here; run --doctor")
 
 
 def evict(reason):
@@ -158,10 +189,14 @@ def evict(reason):
 
     if not cands:
         log("PASS_START reason=%s before=%.1f%% used=%.1fG" % (reason, pct, used / 2**30))
-        log("PASS_END deleted=0 note=no_candidates")
+        if pct > HIGH:
+            loud_no_candidates(pct, used / 2**30, reason)
+        else:
+            log("PASS_END deleted=0 note=no_candidates")
         jlog("eviction", reason=reason, dry=DRY, before_pct=round(pct, 1),
              before_used_gb=round(used / 2**30, 2), before_files=0,
-             deleted=0, freed_gb=0, after_pct=round(pct, 1), note="no_candidates",
+             deleted=0, freed_gb=0, after_pct=round(pct, 1),
+             note="no_candidates_high_usage" if pct > HIGH else "no_candidates",
              cycle_s_since_last_evict=cycle_s, write_rate_gb_per_h=rate)
         return
 
@@ -270,13 +305,18 @@ def maybe_snapshot():
 
 
 def check(reason):
+    global MONITOR_ONLY
+    if MONITOR_ONLY and os.path.isdir(ROOT):
+        MONITOR_ONLY = False
+        log("ROOT %s appeared — resuming eviction" % ROOT)
+        jlog("root_appeared", root=ROOT)
     pct, _, _ = usage_pct()
     if pct > HIGH:
         evict(reason)
 
 
 def report():
-    evs, snaps = [], []
+    evs, snaps, starts, ncs = [], [], [], []
     try:
         with open(JLOG) as f:
             for line in f:
@@ -291,6 +331,10 @@ def report():
                     evs.append(rec)
                 elif rec.get("event") == "snapshot":
                     snaps.append(rec)
+                elif rec.get("event") == "startup":
+                    starts.append(rec)
+                elif rec.get("event") == "no_candidates_high_usage":
+                    ncs.append(rec)
     except OSError as err:
         print("cannot read %s: %s" % (JLOG, err))
         return
@@ -298,6 +342,14 @@ def report():
     total_gb = st.f_blocks * st.f_frsize / 2**30
     print("=== KV pool watchdog report (%s) ===" % now_iso())
     print("disk total: %.0fG" % total_gb)
+    if starts and starts[-1].get("monitor_only"):
+        print("WARNING: last startup was MONITOR-ONLY (ROOT %s missing at startup) — "
+              "watchdog is NOT evicting; fix ROOT and restart (see --doctor)" % starts[-1].get("root"))
+    if ncs:
+        last_nc = ncs[-1]
+        print("WARNING: %d no_candidates_high_usage events — disk exceeded HIGH with "
+              "nothing evictable under ROOT (last %s, root_exists=%s). Run --doctor." % (
+                  len(ncs), last_nc.get("ts"), last_nc.get("root_exists")))
     if snaps:
         s = snaps[-1]
         print("now: %.1f%% used=%.1fG files=%s (snapshot %s)" % (
@@ -342,6 +394,168 @@ def report():
             last.get("cum_evictions"), last.get("cum_deleted"), last.get("cum_freed_gb")))
 
 
+def find_engine_root_dirs():
+    """Scan /proc for engine processes and extract fs secondary_tier root_dir
+    values from their --kv-transfer-config JSON. Returns [(pid, cmdline_head,
+    [root_dirs, ...]), ...]. /proc/<pid>/cmdline is world-readable, so this
+    works even when the engine runs as another user."""
+    found = []
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if not args:
+            continue
+        if not any("vllm" in a or "kv-transfer-config" in a for a in args):
+            continue
+        roots = []
+        for i, a in enumerate(args):
+            cfg_str = None
+            if a == "--kv-transfer-config" and i + 1 < len(args):
+                cfg_str = args[i + 1]
+            elif a.startswith("--kv-transfer-config="):
+                cfg_str = a.split("=", 1)[1]
+            if not cfg_str:
+                continue
+            try:
+                cfg = json.loads(cfg_str)
+            except ValueError:
+                continue
+            extra = cfg.get("kv_connector_extra_config") or {}
+            for tier in extra.get("secondary_tiers") or []:
+                if isinstance(tier, dict) and tier.get("type") == "fs" and tier.get("root_dir"):
+                    roots.append(str(tier["root_dir"]))
+        found.append((pid, " ".join(args[:6]), roots))
+    return found
+
+
+def doctor():
+    """Self-diagnosis for the 'disk full but nothing gets deleted' failure
+    mode. Checks mount, ROOT, engine root_dir match, service state, and
+    eviction history; prints a verdict and exits non-zero when broken."""
+    print("=== kv-pool-watchdog doctor (%s) ===" % now_iso())
+    print("config: MOUNT=%s ROOT=%s HIGH=%s%% LOW=%s%%" % (MOUNT, ROOT, HIGH, LOW))
+    problems = []
+
+    # [1] mount + usage
+    mounted = os.path.ismount(MOUNT)
+    try:
+        st = os.statvfs(MOUNT)
+        total = st.f_blocks * st.f_frsize / 2**30
+        used = (st.f_blocks - st.f_bfree) * st.f_frsize / 2**30
+        pct = 100.0 * (st.f_blocks - st.f_bfree) / st.f_blocks if st.f_blocks else 0.0
+        print("[1] mount %s: %s, %.0fG total, %.1fG used (%.1f%%)" % (
+            MOUNT, "MOUNTED" if mounted else "NOT a mountpoint", total, used, pct))
+        if not mounted:
+            problems.append("%s is not a mountpoint — the KV pool filesystem is not "
+                            "mounted; fix fstab/mount first (watchdog exits until then)" % MOUNT)
+    except OSError as e:
+        print("[1] mount %s: UNREADABLE (%s)" % (MOUNT, e))
+        problems.append("statvfs(%s) failed: %s" % (MOUNT, e))
+
+    # [2] ROOT contents
+    root_exists = os.path.isdir(ROOT)
+    nfiles = size = 0
+    if root_exists:
+        for dirpath, _dirs, files in os.walk(ROOT):
+            for fn in files:
+                try:
+                    st2 = os.stat(os.path.join(dirpath, fn), follow_symlinks=False)
+                except OSError:
+                    continue
+                if statmod.S_ISREG(st2.st_mode):
+                    nfiles += 1
+                    size += st2.st_size
+        print("[2] root %s: EXISTS, %d files, %.1fG" % (ROOT, nfiles, size / 2**30))
+    else:
+        print("[2] root %s: MISSING (watchdog runs monitor-only until it appears)" % ROOT)
+        try:
+            print("    %s top level: %s" % (MOUNT, sorted(os.listdir(MOUNT))[:40]))
+        except OSError:
+            pass
+
+    # [3] engine process + root_dir match
+    eng = find_engine_root_dirs()
+    if eng:
+        for pid, head, roots in eng:
+            print("[3] engine pid %s: %s" % (pid, head))
+            if roots:
+                for r in roots:
+                    match = os.path.realpath(r) == os.path.realpath(ROOT)
+                    print("    fs tier root_dir=%s -> %s" % (r, "MATCHES ROOT" if match else "MISMATCH"))
+                    if not match:
+                        problems.append("engine writes KV to %s but the watchdog watches %s — "
+                                        "set ROOT=%s (Environment=ROOT= in the unit or "
+                                        "/etc/default/kv-pool-watchdog) and restart" % (r, ROOT, r))
+            else:
+                print("    no fs secondary_tiers in its --kv-transfer-config "
+                      "(engine is not tiering KV to disk — check --kv-offloading-size)")
+    else:
+        print("[3] engine process: NOT FOUND — nothing is writing KV tiered files right now")
+
+    # [4] service state
+    try:
+        out = subprocess.run(["systemctl", "is-active", "kv-pool-watchdog.service"],
+                             capture_output=True, text=True, timeout=5)
+        active = (out.stdout or "").strip() or (out.stderr or "").strip() or "unknown"
+        print("[4] watchdog service: %s" % active)
+        if active != "active":
+            problems.append("kv-pool-watchdog.service is '%s' — check "
+                            "'journalctl -u kv-pool-watchdog.service -n 20'" % active)
+    except (OSError, subprocess.SubprocessError):
+        print("[4] watchdog service: systemctl unavailable (skipped)")
+
+    # [5] eviction history
+    evs, ncs = [], []
+    try:
+        with open(JLOG) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("event") == "eviction":
+                    evs.append(rec)
+                elif rec.get("event") == "no_candidates_high_usage":
+                    ncs.append(rec)
+    except OSError:
+        pass
+    real = [e for e in evs if not e.get("dry") and (e.get("deleted") or 0) > 0]
+    if real:
+        last = real[-1]
+        print("[5] last eviction: %s deleted=%s freed=%sG after=%s%% (cumulative %s evictions, %sG freed)" % (
+            last.get("ts"), last.get("deleted"), last.get("freed_gb"),
+            last.get("after_pct"), last.get("cum_evictions"), last.get("cum_freed_gb")))
+    else:
+        print("[5] no successful eviction recorded in %s" % JLOG)
+        if root_exists and nfiles == 0:
+            problems.append("zero KV files under ROOT and no eviction ever ran — the engine "
+                            "may not be tiering to this disk (see [3])")
+    if ncs:
+        print("[5b] %d no_candidates_high_usage events (disk full, nothing evictable) — last: %s" % (
+            len(ncs), ncs[-1].get("ts")))
+        problems.append("history contains no_candidates_high_usage events — ROOT/engine "
+                        "mismatch is the usual cause; run --doctor after fixing")
+
+    print()
+    if problems:
+        print("VERDICT: FAIL (%d problem(s))" % len(problems))
+        for p in problems:
+            print("  - %s" % p)
+        sys.exit(1)
+    print("VERDICT: PASS — mount, ROOT, engine root_dir, service and eviction history are consistent")
+
+
 def add_subtree(fd, watches):
     global WATCHES_DEGRADED
     added = 0
@@ -360,31 +574,39 @@ def add_subtree(fd, watches):
 
 
 def main():
+    global MONITOR_ONLY
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--doctor", action="store_true")
     args = ap.parse_args()
 
     if args.report:
         report()
         return
+    if args.doctor:
+        doctor()
+        return
 
     if not os.path.ismount(MOUNT):
-        log("FATAL %s is not a mountpoint" % MOUNT)
+        log("FATAL %s is not a mountpoint — the KV pool filesystem is not mounted; "
+            "check fstab/mount (systemd keeps retrying via Restart=always)" % MOUNT)
         sys.exit(1)
     if not os.path.isdir(ROOT):
-        log("FATAL %s missing" % ROOT)
-        sys.exit(1)
+        MONITOR_ONLY = True
+        log("WARN %s missing — starting in MONITOR-ONLY mode (usage tracked, no "
+            "eviction until the engine creates it). If the engine writes KV "
+            "elsewhere, point ROOT at that directory — see --doctor." % ROOT)
 
     if args.once:
         maybe_snapshot()
         check("once")
         return
 
-    log("STARTUP mount=%s root=%s high=%.0f low=%.0f dry=%s heartbeat=%ss" % (
-        MOUNT, ROOT, HIGH, LOW, DRY, HB))
+    log("STARTUP mount=%s root=%s high=%.0f low=%.0f dry=%s heartbeat=%ss monitor_only=%s" % (
+        MOUNT, ROOT, HIGH, LOW, DRY, HB, MONITOR_ONLY))
     jlog("startup", mount=MOUNT, root=ROOT, high=HIGH, low=LOW, dry=DRY,
-         heartbeat_s=HB, snap_interval_s=SNAP, pid=os.getpid())
+         heartbeat_s=HB, snap_interval_s=SNAP, monitor_only=MONITOR_ONLY, pid=os.getpid())
     check("startup")
     maybe_snapshot()
     fd = libc.inotify_init1(IN_CLOEXEC | IN_NONBLOCK)

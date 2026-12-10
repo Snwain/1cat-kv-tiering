@@ -46,7 +46,7 @@ re-prefill。完整设计见 [docs/architecture.md](docs/architecture.md)。
 |---|---|
 | `setup-kv-pool.sh` | 建磁盘层：RAID-0/1 或单盘 → ext4（`relatime,nofail`）→ fstab → mdadm 持久化 → 缓存根目录。拒绝根文件系统链上的设备，要求输入 `YES` 确认 |
 | `configure-kv-tiering.py` | 幂等写入引擎 profile 的三个 KV 旗标（内存层 + 磁盘层），自带备份、schema 校验、`--list`、`--restore`、`--dry-run` |
-| `kv-pool-watchdog.py` | 零依赖守护进程：inotify + 心跳，80% → 60% 水位按 atime 驱逐 LRU 块，JSONL 遥测，`--report` 空转分析 |
+| `kv-pool-watchdog.py` | 零依赖守护进程：inotify + 心跳，80% → 60% 水位按 atime 驱逐 LRU 块，JSONL 遥测，`--report` 空转分析，`--doctor` 全链路自检 |
 | `install.sh` / `uninstall.sh` | 看门狗 systemd 服务装卸（环境变量旋钮：`MOUNT`、`KV_ROOT`、`HIGH_PCT`、`LOW_PCT` 等） |
 | `verify-kv-tier.py` | 冷/热两轮 TTFT + 命中 token 实测，给出 PASS / PARTIAL / FAIL 判定 |
 | `docs/` | [体系结构](docs/architecture.md) · [移植指南](docs/porting.md) · [调参](docs/tuning.md) · [遥测 schema](docs/telemetry.md) |
@@ -82,6 +82,10 @@ python3 verify-kv-tier.py
 * `configure-kv-tiering.py` 每次写入前先备份 profile 记录，并用产品自己的
   schema 校验；`--restore` 可回滚。
 * 看门狗只删缓存块，引擎对丢失内容自动重算。
+* 看门狗从不静默失效：缓存根目录缺失时自动转入 monitor-only 模式并打显眼
+  WARN（目录出现后自动恢复驱逐）；盘满且无可驱逐块时打明确告警；`--doctor`
+  校验全链路（挂载 → 根目录 → 引擎 root_dir → 服务 → 驱逐历史），给出
+  PASS/FAIL 判定。
 * 不含任何凭据，无网络调用，没有任何数据离开本机。
 
 ## 许可

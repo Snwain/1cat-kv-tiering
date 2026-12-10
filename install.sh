@@ -10,7 +10,7 @@
 #   2. install kv-pool-watchdog.py -> /usr/local/sbin/
 #   3. write /etc/systemd/system/kv-pool-watchdog.service (mount-unit aware)
 #   4. enable + start
-#   5. print verification (status, log tail, first report)
+#   5. print verification (status, log tail, first report, doctor verdict)
 set -euo pipefail
 
 MOUNT="${MOUNT:-/mnt/nvme-kv}"
@@ -35,6 +35,13 @@ if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q "$MOUNT"; then
 fi
 if [[ ! -d "$KV_ROOT" ]]; then
   echo "WARN: KV root $KV_ROOT does not exist yet (OneCat Studio creates it on first disk-tier write)."
+  echo "      The watchdog will run monitor-only until it appears. If it never appears,"
+  echo "      the engine may be writing KV somewhere else — check that the fs"
+  echo "      secondary_tier root_dir in the engine launch args matches KV_ROOT."
+  if [[ -d "$MOUNT" ]]; then
+    echo "      top level of $MOUNT:"
+    ls -A "$MOUNT" 2>/dev/null | head -20 | sed 's/^/        /' || true
+  fi
 fi
 
 # systemd escapes '/'->'-' and '.'->'-' in unit names; /mnt/nvme-kv -> mnt-nvme-kv.mount
@@ -79,5 +86,8 @@ tail -6 "$LOG" 2>/dev/null || echo "(no log yet)"
 echo
 echo "=== first report ==="
 python3 /usr/local/sbin/kv-pool-watchdog.py --report 2>/dev/null || true
+echo
+echo "=== doctor (run again any time: sudo python3 /usr/local/sbin/kv-pool-watchdog.py --doctor) ==="
+python3 /usr/local/sbin/kv-pool-watchdog.py --doctor 2>/dev/null || true
 echo
 echo "Installed. Telemetry: $JLOG   Text log: $LOG   State: $STATE_FILE"
