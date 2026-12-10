@@ -1,106 +1,93 @@
-# onecat-kv-watchdog
+# 1cat-kv-tiering
 
-A tiny, dependency-free daemon that keeps **OneCat Studio's disk KV-cache tier**
-inside watermarks — plus structured telemetry so you can actually tune it.
+A complete, portable **KV-cache tiering system for OneCat Studio (vLLM)**:
+GPU VRAM → host RAM → spare disk (Optane / NVMe / SATA / HDD), with a
+watermark watchdog, structured telemetry, and one-shot portability scripts.
 
 [中文文档](README.zh.md)
 
 ## The problem
 
-OneCat Studio caches KV blocks in three tiers: **GPU VRAM → host RAM → disk**.
-On a host where the disk tier sits on fast-but-small media (e.g. a 2×16 GB Intel
-Optane PMem RAID-0 array), one busy session with a long context can refill the
-disk in **minutes**. Left unsupervised, the tier fills to 100% and the engine
-starts stalling or erroring on cache writes.
+OneCat Studio's engine caches KV blocks in three tiers: **GPU VRAM → host RAM
+→ disk**. VRAM is tiny and RAM is precious; a spare disk is usually free.
+Without a disk tier, every repeated or long-context prompt pays full prefill
+again. With a disk tier that nobody supervises, one busy session can fill the
+tier in minutes and stall cache writes.
 
-On the reference deployment (Qwen4-35B-A3B-NVFP4, 4×V100), the disk tier cut
-time-to-first-token from ~1.1 s to ~0.35 s with ~98.7% cached tokens. Keeping
-that tier healthy is the whole point of this watchdog.
+This toolkit gives you the whole loop in one place: **build the pool → wire
+the tiers → keep it healthy → prove it works.**
 
-## What it does
+## Measured results
 
-`kv-pool-watchdog.py` watches the disk-tier directory. When usage crosses a
-**high watermark** (default **80%**), it deletes the least-recently-used cache
-blocks (by `atime`) until usage drops to a **low watermark** (default **60%**).
+Reference deployment: Qwen4-35B-A3B-NVFP4 on 4×V100, disk tier on a 2×16 GB
+Intel Optane PMem RAID-0, 32 GiB RAM tier:
 
-- **Event-driven** — an `inotify` watch on the cache tree fires an immediate
-  check on every create/move/delete; a 30 s heartbeat is the fallback.
-- **Eviction is safe** — these are pure cache blocks. The engine transparently
-  recomputes anything evicted: you lose a re-prefill, never correctness.
-- **Dry-run mode** — `DRY_RUN=1` previews exactly what would be deleted and
-  touches nothing.
-- **Zero dependencies** — Python 3 standard library only (`ctypes` for inotify,
-  no pip packages). Works on any Python 3.8+.
-
-## Telemetry
-
-Every action is recorded as one JSON line in `/var/log/kv-pool-watchdog.jsonl`:
-
-| event | when | what you learn |
+| | cold (prefill) | warm (cached) |
 |---|---|---|
-| `startup` | service start | config echo, pid |
-| `snapshot` | every 5 min | usage %, used GB, file count, refill rate (GB/h), ETA back to the high watermark |
-| `eviction` | each eviction pass | before/after level, deleted count & GB, **age profile of the deleted files**, refill cycle since the last eviction, write rate, cumulative counters |
+| TTFT | ~1.1 s | ~0.35 s |
+| cached tokens | 0% | ~98.7% |
 
-Summarize everything with:
+Recomputing prefill is orders of magnitude more expensive than loading the
+same blocks from disk. That is the entire point.
 
-```bash
-kv-pool-watchdog.py --report
+## The system
+
+```
+ prompt ──▶ prefix match ──▶ tier 1: GPU VRAM   (fastest, smallest)
+                          ──▶ tier 2: host RAM   (--kv-offloading-size, native)
+                          ──▶ tier 3: disk       (TieringOffloadingSpec, fs root_dir)
+                                    │
+                          kv-pool-watchdog: watermark eviction + telemetry
 ```
 
-It prints the current level, average refill rate, full eviction history, the
-average refill cycle, and a **churn verdict** — i.e. whether you are sweeping
-cache that was written less than an hour ago (see [docs/tuning.md](docs/tuning.md)).
+Evicted blocks are simply recomputed — **eviction can never break
+correctness**, it only costs a re-prefill. Full design:
+[docs/architecture.md](docs/architecture.md).
 
-Full field-by-field schema: [docs/telemetry.md](docs/telemetry.md).
+## Components
 
-## Install
+| file | role |
+|---|---|
+| `setup-kv-pool.sh` | build the disk tier: RAID-0/1 or single device → ext4 (`relatime,nofail`) → fstab → mdadm persistence → cache root. Refuses root-chain devices, asks for `YES` |
+| `configure-kv-tiering.py` | idempotently set the engine profile's three KV flags (RAM tier + disk tier), with backup, schema validation, `--list`, `--restore`, `--dry-run` |
+| `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis |
+| `install.sh` / `uninstall.sh` | watchdog systemd service install/removal (env knobs: `MOUNT`, `KV_ROOT`, `HIGH_PCT`, `LOW_PCT`, ...) |
+| `verify-kv-tier.py` | cold-vs-warm TTFT + cached-token measurement with PASS/PARTIAL/FAIL verdict |
+| `docs/` | [architecture](docs/architecture.md) · [porting](docs/porting.md) · [tuning](docs/tuning.md) · [telemetry](docs/telemetry.md) |
 
-OneCat Studio defaults (disk tier at `/mnt/nvme-kv`, cache root
-`/mnt/nvme-kv/kv-1cat`):
+## Quickstart — port it to your machine in five commands
 
 ```bash
+# 1. build the pool (RAID-0 by default; RAID_LEVEL=1 to mirror; MOUNT=... to move)
+sudo DEVICES=/dev/nvme1n1 ./setup-kv-pool.sh
+
+# 2. wire the engine profile to RAM + disk tiers
+sudo python3 configure-kv-tiering.py --list
+sudo python3 configure-kv-tiering.py --profile-id <ID> --size-gib 32
+
+# 3. restart the engine (1Cat Studio UI), then check the log for
+#    "Creating v1 connector with name: OffloadingConnector"
+
+# 4. install the watchdog
 sudo ./install.sh
+
+# 5. prove the tiers work
+python3 verify-kv-tier.py
 ```
 
-Override via environment variables:
+Requirements: Linux + systemd, Python 3.8+ (stdlib only), OneCat Studio with a
+runtime that accepts the `--kv-offloading-*` flags. **Any disk works** — Optane
+is ideal, plain SSDs are fine, HDDs are usable (smaller gains). Details and
+troubleshooting: [docs/porting.md](docs/porting.md).
 
-```bash
-sudo MOUNT=/data/kv KV_ROOT=/data/kv/kv-1cat HIGH_PCT=85 LOW_PCT=65 ./install.sh
-```
+## Safety notes
 
-Requirements: root, Python 3.8+, systemd, and OneCat Studio already configured
-to use the watched directory as its disk KV tier.
-
-`uninstall.sh` removes the service and script; logs and telemetry are kept.
-
-## Configuration
-
-| env | default | meaning |
-|---|---|---|
-| `MOUNT` | `/mnt/nvme-kv` | filesystem to watch (watermark is computed on this fs) |
-| `ROOT` | `$MOUNT/kv-1cat` | cache root that gets evicted from |
-| `HIGH_PCT` | `80` | usage % that triggers an eviction pass |
-| `LOW_PCT` | `60` | usage % an eviction pass stops at |
-| `HEARTBEAT` | `30` | fallback check interval, seconds |
-| `SNAP_INTERVAL` | `300` | snapshot record interval, seconds |
-| `DRY_RUN` | `0` | `1` = preview only, never delete |
-| `LOG` | `/var/log/kv-pool-watchdog.log` | legacy human-readable text log |
-| `JLOG` | `/var/log/kv-pool-watchdog.jsonl` | structured telemetry (JSONL) |
-| `STATE_FILE` | `/var/lib/kv-pool-watchdog-state.json` | cumulative counters + refill-cycle bookkeeping |
-
-CLI flags: `--once` (single check pass, for testing) and `--report`
-(analyze the JSONL and print an optimization summary).
-
-## How eviction picks victims
-
-1. Walk `ROOT`, collect every regular file with its `atime` and size.
-2. Sort oldest-`atime` first.
-3. Walk the sorted list, accumulating freed bytes, and stop as soon as the
-   *simulated* usage (using a constant denominator, so deleted bytes that move
-   from "used" to "available" are counted correctly) reaches `LOW_PCT`.
-4. Delete in that order, re-checking the live water level every 25 files so it
-   never over-deletes. Empty directories are pruned afterward.
+* `setup-kv-pool.sh` **wipes the devices you name** (typed confirmation, and
+  it refuses anything on the root filesystem chain). The pool holds only cache.
+* `configure-kv-tiering.py` backs up the profile record before every write and
+  validates against the product schema; `--restore` rolls back.
+* The watchdog deletes only cache blocks; the engine recomputes what it loses.
+* No credentials, no network calls, no telemetry leaves the machine.
 
 ## License
 

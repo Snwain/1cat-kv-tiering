@@ -1,100 +1,88 @@
-# onecat-kv-watchdog（中文）
+# 1cat-kv-tiering（中文）
 
-一个零依赖的小守护进程，把 **OneCat Studio 的磁盘 KV 缓存层**守在水位线以内，
-并附带结构化遥测日志，方便你真正把它调好。
+为 **OneCat Studio（vLLM）** 打造的完整、可移植 **KV 缓存三级体系**：
+显存 → 内存 → 磁盘（傲腾 / NVMe / SATA / 硬盘均可），带水位看门狗、结构化
+遥测，和一次性移植脚本。
 
 [English](README.md)
 
 ## 要解决的问题
 
-OneCat Studio 的 KV 缓存分三级：**显存 → 内存 → 磁盘**。如果磁盘层放在
-「快但小」的介质上（比如 2×16 GB  Intel 傲腾 PMem 组的 RAID-0），一个上下文
-很长的活跃会话**几分钟**就能把盘写满。没人看着的话，缓存层涨到 100%，引擎
-写缓存时就开始卡顿甚至报错。
+引擎的 KV 缓存分三级：**显存 → 内存 → 磁盘**。显存太小、内存金贵，而手里
+往往有一块闲置盘。没有磁盘层，每次重复或长上下文 prompt 都要重新预填充；
+有磁盘层但没人管，一个活跃会话几分钟就能把盘写满，缓存写入开始卡顿报错。
 
-在参考部署上（Qwen4-35B-A3B-NVFP4，4×V100），磁盘层把首 token 延迟从 ~1.1 s
-压到 ~0.35 s，缓存命中约 98.7%。守住这一层，就是这个看门狗的全部意义。
+这个仓库把整条链路做成一个体系：**建池 → 接层级 → 守住水位 → 验证生效**，
+有傲腾或者普通硬盘的机器可以一次性移植过去。
 
-## 它做什么
+## 实测效果
 
-`kv-pool-watchdog.py` 盯着磁盘缓存目录。用量越过**高水位**（默认 **80%**）时，
-按 `atime` 从最旧开始删缓存块，一直删到用量回落到**低水位**（默认 **60%**）。
+参考部署：Qwen4-35B-A3B-NVFP4，4×V100，磁盘层 = 2×16 GB Intel 傲腾 PMem
+RAID-0，内存层 32 GiB：
 
-- **事件驱动**——对缓存树挂 `inotify`，每次创建/移动/删除都立刻触发检查；
-  30 秒心跳兜底。
-- **删除是安全的**——这些都是纯缓存块，引擎对被删内容会自动重算：损失的只是
-  一次 re-prefill，永远不影响正确性。
-- **演练模式**——`DRY_RUN=1` 只预览会删什么，一个字节都不动。
-- **零依赖**——只用 Python 3 标准库（inotify 走 `ctypes`，不装任何 pip 包），
-  Python 3.8+ 即可。
-
-## 遥测日志
-
-每个动作都以一行 JSON 记进 `/var/log/kv-pool-watchdog.jsonl`：
-
-| 事件 | 何时 | 你能看出什么 |
+| | 冷（预填充） | 热（命中缓存） |
 |---|---|---|
-| `startup` | 服务启动 | 配置回显、进程号 |
-| `snapshot` | 每 5 分钟 | 用量 %、已用 GB、文件数、回涨速度（GB/h）、多久后会再撞高水位 |
-| `eviction` | 每轮驱逐 | 驱逐前后水位、删了几个/几 GB、**被删文件的年龄分布**、距上轮驱逐的回涨周期、写入速度、累计计数 |
+| 首 token 延迟 | ~1.1 s | ~0.35 s |
+| 缓存命中 token 占比 | 0% | ~98.7% |
 
-一条命令汇总全部：
+重算一次预填充远比从盘里读回同样的块贵——这就是全部意义。
 
-```bash
-kv-pool-watchdog.py --report
+## 体系结构
+
+```
+ prompt ──▶ 前缀匹配 ──▶ 第 1 级：显存     （最快、最小）
+                     ──▶ 第 2 级：内存     （--kv-offloading-size，native）
+                     ──▶ 第 3 级：磁盘     （TieringOffloadingSpec，fs root_dir）
+                               │
+                     kv-pool-watchdog：水位驱逐 + 遥测
 ```
 
-它会打印当前水位、平均回涨速度、完整驱逐历史、平均回涨周期，以及一个
-**空转判定**——也就是你有没有在扫「一小时内刚写进来」的缓存
-（见 [docs/tuning.md](docs/tuning.md)）。
+被驱逐的块会自动重算——**驱逐永远不会影响正确性**，损失的只是一次
+re-prefill。完整设计见 [docs/architecture.md](docs/architecture.md)。
 
-逐字段 schema：[docs/telemetry.md](docs/telemetry.md)。
+## 组成部分
 
-## 安装
+| 文件 | 职责 |
+|---|---|
+| `setup-kv-pool.sh` | 建磁盘层：RAID-0/1 或单盘 → ext4（`relatime,nofail`）→ fstab → mdadm 持久化 → 缓存根目录。拒绝根文件系统链上的设备，要求输入 `YES` 确认 |
+| `configure-kv-tiering.py` | 幂等写入引擎 profile 的三个 KV 旗标（内存层 + 磁盘层），自带备份、schema 校验、`--list`、`--restore`、`--dry-run` |
+| `kv-pool-watchdog.py` | 零依赖守护进程：inotify + 心跳，80% → 60% 水位按 atime 驱逐 LRU 块，JSONL 遥测，`--report` 空转分析 |
+| `install.sh` / `uninstall.sh` | 看门狗 systemd 服务装卸（环境变量旋钮：`MOUNT`、`KV_ROOT`、`HIGH_PCT`、`LOW_PCT` 等） |
+| `verify-kv-tier.py` | 冷/热两轮 TTFT + 命中 token 实测，给出 PASS / PARTIAL / FAIL 判定 |
+| `docs/` | [体系结构](docs/architecture.md) · [移植指南](docs/porting.md) · [调参](docs/tuning.md) · [遥测 schema](docs/telemetry.md) |
 
-OneCat Studio 默认布局（磁盘层在 `/mnt/nvme-kv`，缓存根在
-`/mnt/nvme-kv/kv-1cat`）：
+## 快速开始——五条命令移植到你的机器
 
 ```bash
+# 1. 建池（默认 RAID-0；RAID_LEVEL=1 做镜像；MOUNT=... 换挂载点）
+sudo DEVICES=/dev/nvme1n1 ./setup-kv-pool.sh
+
+# 2. 把引擎 profile 接到内存层 + 磁盘层
+sudo python3 configure-kv-tiering.py --list
+sudo python3 configure-kv-tiering.py --profile-id <ID> --size-gib 32
+
+# 3. 重启引擎（1Cat Studio 界面），日志里确认出现
+#    "Creating v1 connector with name: OffloadingConnector"
+
+# 4. 装看门狗
 sudo ./install.sh
+
+# 5. 验证层级真的在工作
+python3 verify-kv-tier.py
 ```
 
-用环境变量覆盖：
+前置条件：Linux + systemd、Python 3.8+（全程只用标准库）、OneCat Studio 且
+运行时支持 `--kv-offloading-*` 旗标。**什么盘都行**——傲腾最理想，普通 SSD
+没问题，机械盘也能用（收益小一些）。细节与排障：[docs/porting.md](docs/porting.md)。
 
-```bash
-sudo MOUNT=/data/kv KV_ROOT=/data/kv/kv-1cat HIGH_PCT=85 LOW_PCT=65 ./install.sh
-```
+## 安全说明
 
-前置条件：root、Python 3.8+、systemd，以及 OneCat Studio 已把被监视目录配成
-它的磁盘 KV 层。
-
-`uninstall.sh` 会卸掉服务和脚本；日志和遥测保留。
-
-## 配置项
-
-| 环境变量 | 默认 | 含义 |
-|---|---|---|
-| `MOUNT` | `/mnt/nvme-kv` | 要监视的文件系统（水位按这个 fs 算） |
-| `ROOT` | `$MOUNT/kv-1cat` | 被驱逐的缓存根目录 |
-| `HIGH_PCT` | `80` | 触发一轮驱逐的用量 % |
-| `LOW_PCT` | `60` | 一轮驱逐停下的用量 % |
-| `HEARTBEAT` | `30` | 兜底检查间隔（秒） |
-| `SNAP_INTERVAL` | `300` | snapshot 记录间隔（秒） |
-| `DRY_RUN` | `0` | `1` = 只预览，绝不删 |
-| `LOG` | `/var/log/kv-pool-watchdog.log` | 传统可读文本日志 |
-| `JLOG` | `/var/log/kv-pool-watchdog.jsonl` | 结构化遥测（JSONL） |
-| `STATE_FILE` | `/var/lib/kv-pool-watchdog-state.json` | 累计计数 + 回涨周期记账 |
-
-命令行参数：`--once`（只跑一轮检查，用于测试）、`--report`（分析 JSONL 并
-打印调参摘要）。
-
-## 驱逐怎么选牺牲品
-
-1. 遍历 `ROOT`，收集每个常规文件的 `atime` 和大小。
-2. 按 `atime` 从旧到新排序。
-3. 沿排序表累加将释放的字节，一旦**模拟**用量（分母恒定，这样「已用→可用」
-   的移动字节被正确计入）达到 `LOW_PCT` 就停。
-4. 按这个顺序删，每删 25 个回读一次真实水位，绝不超删；之后清空目录。
+* `setup-kv-pool.sh` 会**清空你指定的设备**（需要手动输入确认，且拒绝根文件
+  系统链上的设备）。池里只有缓存数据。
+* `configure-kv-tiering.py` 每次写入前先备份 profile 记录，并用产品自己的
+  schema 校验；`--restore` 可回滚。
+* 看门狗只删缓存块，引擎对丢失内容自动重算。
+* 不含任何凭据，无网络调用，没有任何数据离开本机。
 
 ## 许可
 
