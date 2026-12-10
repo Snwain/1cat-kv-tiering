@@ -1,0 +1,30 @@
+# /etc/systemd/system/kv-pool-watchdog.service
+#
+# Reference unit for onecat-kv-watchdog.
+# `install.sh` generates the real unit with paths matched to your MOUNT /
+# KV_ROOT (including the correct systemd mount-unit name for After=/Wants=).
+# Keep this file as documentation of the default OneCat Studio layout.
+
+[Unit]
+Description=KV disk cache watermark watchdog (OneCat Studio disk tier)
+After=local-fs.target mnt-nvme-kv.mount
+Wants=mnt-nvme-kv.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/kv-pool-watchdog.py
+# --- OneCat Studio defaults (override to taste) ---
+Environment=MOUNT=/mnt/nvme-kv
+Environment=ROOT=/mnt/nvme-kv/kv-1cat
+Environment=HIGH_PCT=80
+Environment=LOW_PCT=60
+Environment=HEARTBEAT=30
+Environment=SNAP_INTERVAL=300
+Environment=LOG=/var/log/kv-pool-watchdog.log
+Environment=JLOG=/var/log/kv-pool-watchdog.jsonl
+Environment=STATE_FILE=/var/lib/kv-pool-watchdog-state.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
