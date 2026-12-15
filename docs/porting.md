@@ -125,6 +125,41 @@ fails.
 | disk full but nothing gets deleted | run `sudo python3 /usr/local/sbin/kv-pool-watchdog.py --doctor`. It checks mount, KV root, the engine process's `root_dir` vs the watchdog's `ROOT`, service state and eviction history, and prints a verdict with fixes. The classic cause is an engine writing KV to a directory the watchdog does not watch — set `KV_ROOT` (or the `ROOT=` unit env) to the engine's `root_dir` and reinstall. The log also gets an explicit `WARN ... MONITOR-ONLY` / no-candidates warning (with the mount's top-level listing) instead of failing silently. |
 | blocks never evicted | filesystem mounted `noatime` — remount with `relatime` |
 | churn verdict: evicting <1 h old blocks | raise HIGH_PCT or grow the RAM tier ([tuning.md](tuning.md)) |
+| mount silently gone, KV landing on the root filesystem | `findmnt /mnt/nvme-kv` shows `/` — see "Hardening against a silent mount failure" below |
+| watchdog `FATAL` every 5 s in the log | pool not mounted: `mdadm --detail /dev/mdX`, `journalctl -u mnt-nvme\\x2dkv.mount` |
+
+## Hardening against a silent mount failure
+
+`setup-kv-pool.sh` writes the fstab entry with `nofail`, so a dead pool never
+blocks boot. The flip side is a failure mode worth knowing about:
+
+* if the array/filesystem does not come up (a member disk dropped, a PCIe
+  address changed after adding hardware, a controller reset), the mountpoint
+  stays an empty directory **on the root filesystem**;
+* the engine only sees a path — it writes KV blocks there, and nothing inside
+  the engine notices that the "disk tier" is now eating the system disk;
+* the watchdog exits with `FATAL` and systemd restarts it every 5 s, so the only
+  trace is a line in `$LOG` every few seconds.
+
+Measured on the reference deployment: one hour and fourteen minutes in that
+state wrote 59 GB of KV blocks onto the root filesystem.
+
+Checks and mitigations:
+
+* watch the mount, not just the process — `findmnt /mnt/nvme-kv` must show the
+  array device, not the root filesystem;
+* set `NASWATCH_URL` so the watchdog POSTs `{mounted, md_state, ...}` to your
+  monitoring endpoint and alert when `mounted` goes false (see
+  [telemetry.md](telemetry.md));
+* the mount unit is loud when it fails: `journalctl -u mnt-nvme\\x2dkv.mount`
+  shows `Dependency failed for mnt-nvme-kv.mount` when a member is missing;
+* if the pool lives on passthrough (vfio) devices inside a VM, pin those PCI
+  addresses by **device serial**, not by slot: adding or removing any PCIe
+  device can shift every bus number, and the VM then boots with the wrong disks
+  attached;
+* do not let the host auto-assemble an array made of disks you pass through:
+  add `ARRAY <ignore> UUID=<array uuid>` to `/etc/mdadm/mdadm.conf` **and
+  rebuild the initramfs** (`update-initramfs -u`) — assembly happens there.
 
 ## Uninstall
 

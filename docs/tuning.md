@@ -168,3 +168,10 @@ sanity-check the new cutoff before letting the daemon run.
 | pass duration | 0.05–0.06 s |
 
 In this regime the tier behaves as a write-through buffer; see §5 item 4.
+
+> Note (2026-12-15): the table above was measured on the original 2-disk 26 GB
+> pool. The deployment now runs 4 disks (53.6 GB usable, RAID-0) on the same
+> workload. Pool-wide write volume from the watchdog's eviction telemetry
+> averaged ~870 GB/day over four days of real use (peak ~1.9 TB in a day, quiet
+> days ~16 GB), i.e. ~220 GB/day per disk at the average and ~480 GB/day per
+> disk on a burst day once split across the four devices.

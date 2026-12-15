@@ -19,8 +19,8 @@ the tiers → keep it healthy → prove it works.**
 
 ## Measured results
 
-Reference deployment: Qwen4-35B-A3B-NVFP4 on 4×V100, disk tier on a 2×16 GB
-Intel Optane PMem RAID-0, 32 GiB RAM tier:
+Reference deployment: Qwen4-35B-A3B-NVFP4 on 4×V100, disk tier on a 4×16 GB
+Intel Optane PMem RAID-0 (53.6 GB usable), 32 GiB RAM tier:
 
 | | cold (prefill) | warm (cached) |
 |---|---|---|
@@ -50,7 +50,7 @@ correctness**, it only costs a re-prefill. Full design:
 |---|---|
 | `setup-kv-pool.sh` | build the disk tier: RAID-0/1 or single device → ext4 (`relatime,nofail`) → fstab → mdadm persistence → cache root. Refuses root-chain devices, asks for `YES` |
 | `configure-kv-tiering.py` | idempotently set the engine profile's three KV flags (RAM tier + disk tier), with backup, schema validation, `--list`, `--restore`, `--dry-run` |
-| `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis, `--doctor` full-chain self-diagnosis |
+| `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis, `--doctor` full-chain self-diagnosis, optional pool-health push (`NASWATCH_URL`) |
 | `install.sh` / `uninstall.sh` | watchdog systemd service install/removal (env knobs: `MOUNT`, `KV_ROOT`, `HIGH_PCT`, `LOW_PCT`, ...) |
 | `verify-kv-tier.py` | cold-vs-warm TTFT + cached-token measurement with PASS/PARTIAL/FAIL verdict |
 | `docs/` | [architecture](docs/architecture.md) · [porting](docs/porting.md) · [tuning](docs/tuning.md) · [telemetry](docs/telemetry.md) |
@@ -87,12 +87,21 @@ troubleshooting: [docs/porting.md](docs/porting.md).
 * `configure-kv-tiering.py` backs up the profile record before every write and
   validates against the product schema; `--restore` rolls back.
 * The watchdog deletes only cache blocks; the engine recomputes what it loses.
-* The watchdog never fails silently: a missing KV root puts it in monitor-only
-  mode with a loud WARN (eviction resumes automatically when the directory
-  appears), a full disk with nothing evictable gets an explicit warning, and
-  `--doctor` verifies the whole chain (mount → root → engine `root_dir` →
-  service → eviction history) with a PASS/FAIL verdict.
-* No credentials, no network calls, no telemetry leaves the machine.
+* The watchdog never fails silently — but logging is not alerting. A missing KV
+  root puts it in monitor-only mode with a loud WARN (eviction resumes
+  automatically when the directory appears), a full disk with nothing evictable
+  gets an explicit warning, and `--doctor` verifies the whole chain (mount →
+  root → engine `root_dir` → service → eviction history) with a PASS/FAIL
+  verdict. If the *mount itself* is gone the watchdog exits `FATAL` and systemd
+  restarts it every 5 s — nothing tells you unless you point `NASWATCH_URL` at a
+  monitoring endpoint (see [docs/telemetry.md](docs/telemetry.md)).
+* `nofail` in fstab keeps the machine booting when the pool fails to mount —
+  which also means the mountpoint quietly degrades to an empty directory on the
+  root filesystem and the engine keeps writing KV blocks there. Guard against
+  it: see [docs/porting.md](docs/porting.md) → "Hardening against a silent mount
+  failure".
+* No credentials. No network calls unless you set `NASWATCH_URL` — then only
+  pool health is POSTed, to the endpoint you name.
 
 ## License
 

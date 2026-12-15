@@ -126,3 +126,28 @@ jq -r 'select(.event=="eviction" and (.dry|not)) | "\(.ts) newest_del_age=\(.del
 
 Or just run the built-in analyzer: `kv-pool-watchdog.py --report`
 (see `tuning.md`).
+
+## Optional: pool-health push (`NASWATCH_URL`)
+
+Off by default. Set `NASWATCH_URL` (one or more comma-separated base URLs, e.g.
+`http://monitor.example:8790`) and every check pass POSTs a small JSON record
+to `<base>/api/ingest/kvpool`:
+
+```json
+{
+  "ts": 1797262448, "mounted": true, "mount": "/mnt/nvme-kv",
+  "md_state": "md127:active", "host": "gpu-box",
+  "pct": 12.3, "used_gb": 6.44, "total_gb": 52.5,
+  "disks": [{"dev": "nvme0n1", "controller": "nvme0", "temp_c": 29.9,
+             "serial": "…", "model": "INTEL MEMPEK1J016GA", "size_gb": 13.4}]
+}
+```
+
+* when the mount is missing the same record is sent with `"mounted": false`
+  (and no `pct`), right before the watchdog exits `FATAL` — that is the one
+  worth alerting on;
+* `md_state` is the condensed `/proc/mdstat` state (`md127:active`, …);
+* `disks` is a per-disk temperature/serial list read from `/sys/class/hwmon` +
+  `/sys/block` (no smartctl needed);
+* delivery is best-effort: a failure is logged at most once per 30 min and never
+  blocks eviction. `NASWATCH_FALLBACK` takes extra base URLs to try.

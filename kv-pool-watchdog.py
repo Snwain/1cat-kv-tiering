@@ -14,11 +14,19 @@ Telemetry (structured JSONL, default /var/log/kv-pool-watchdog.jsonl):
   text LOG keeps legacy PASS_* lines for continuity.
 
 Env: MOUNT ROOT HIGH_PCT LOW_PCT LOG JLOG STATE_FILE DRY_RUN HEARTBEAT SNAP_INTERVAL
+     NASWATCH_URL NASWATCH_FALLBACK (optional health push, off by default)
 CLI: --once   single check pass then exit (preview/testing)
      --report analyze the JSONL and print an optimization summary
      --doctor self-diagnosis: mount, ROOT, engine root_dir match, service,
             eviction history — run this first when "disk full but nothing
             gets deleted"
+
+Optional monitoring push (off by default): set NASWATCH_URL to one or more
+comma-separated base URLs and every check pass POSTs pool health
+{ts, mounted, mount, md_state, host, pct, used_gb, total_gb, disks[]} to
+<url>/api/ingest/kvpool. A watcher on the other end can then alert when the
+pool mount disappears — the failure mode where the engine silently writes KV
+blocks onto the root filesystem.
 """
 import argparse
 import ctypes
@@ -42,6 +50,10 @@ STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/kv-pool-watchdog-state.json"
 DRY = os.environ.get("DRY_RUN", "") == "1"
 HB = float(os.environ.get("HEARTBEAT", "30"))
 SNAP = float(os.environ.get("SNAP_INTERVAL", "300"))
+# Optional pool-health push (off unless NASWATCH_URL is set): comma-separated base URLs.
+NASWATCH_URL = os.environ.get("NASWATCH_URL", "")
+NASWATCH_FALLBACK = tuple(u.strip() for u in os.environ.get("NASWATCH_FALLBACK", "").split(",") if u.strip())
+_REP_ERR = {"msg": None, "ts": 0.0}
 
 IN_CLOEXEC, IN_NONBLOCK = 0o2000000, 0o4000  # O_CLOEXEC=2^19, O_NONBLOCK=2^11
 IN_CREATE, IN_MOVED_TO, IN_DELETE = 0x100, 0x80, 0x200
@@ -78,6 +90,107 @@ def jlog(event, **fields):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError as e:
         print("jlog write failed: %s" % e, flush=True)
+
+
+def md_states():
+    """把 /proc/mdstat 里的 md 设备状态压成 md127:active 之类，给 naswatch 告警用。"""
+    out = []
+    try:
+        with open("/proc/mdstat") as f:
+            for line in f:
+                if line.startswith("md"):
+                    dev, _, rest = line.partition(":")
+                    toks = rest.split()
+                    out.append("%s:%s" % (dev.strip(), toks[0] if toks else "unknown"))
+    except OSError:
+        pass
+    return ",".join(out) or "none"
+
+
+def disk_temps():
+    """KV 池盘（4 块傲腾）的温度：/sys/class/hwmon 里 name==nvme 的 temp1，按控制器名对到块设备。"""
+    temps = {}
+    try:
+        for h in sorted(os.listdir("/sys/class/hwmon")):
+            base = os.path.join("/sys/class/hwmon", h)
+            try:
+                with open(os.path.join(base, "name")) as f:
+                    if f.read().strip() != "nvme":
+                        continue
+                ctl = os.path.basename(os.readlink(os.path.join(base, "device")))
+                with open(os.path.join(base, "temp1_input")) as f:
+                    temps[ctl] = round(int(f.read().strip()) / 1000.0, 1)
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    out = []
+    try:
+        blocks = sorted(n for n in os.listdir("/sys/block") if n.startswith("nvme"))
+    except OSError:
+        blocks = []
+    for n in blocks:
+        i = n.find("n", 4)
+        if i < 0:
+            continue
+        ctl = n[:i]
+        if ctl not in temps:
+            continue
+        rec = {"dev": n, "temp_c": temps[ctl], "controller": ctl}
+        for key, path in (("serial", "device/serial"), ("model", "device/model")):
+            try:
+                with open("/sys/block/%s/%s" % (n, path)) as f:
+                    rec[key] = f.read().strip()
+            except OSError:
+                pass
+        try:
+            with open("/sys/block/%s/size" % n) as f:
+                rec["size_gb"] = round(int(f.read().strip()) * 512 / 2**30, 1)
+        except (OSError, ValueError):
+            pass
+        out.append(rec)
+    return out
+
+
+def report_state(mounted=None):
+    """把 KV 池挂载状态推给 naswatch（告警出口，走 QQ）。上报失败绝不影响驱逐。"""
+    import urllib.request
+    if mounted is None:
+        mounted = os.path.ismount(MOUNT)
+    rec = {"ts": int(time.time()), "mounted": bool(mounted), "mount": MOUNT,
+           "md_state": md_states(), "host": os.uname()[1]}
+    rec["disks"] = disk_temps()
+    if mounted:
+        try:
+            pct, used, avail = usage_pct()
+            rec["pct"] = round(pct, 1)
+            rec["used_gb"] = round(used / 2**30, 2)
+            rec["total_gb"] = round((used + avail) / 2**30, 1)
+        except OSError as e:
+            rec["err"] = str(e)[:200]
+    bases = [u.strip().rstrip("/") for u in NASWATCH_URL.split(",") if u.strip()]
+    for b in NASWATCH_FALLBACK:
+        if b not in bases:
+            bases.append(b)
+    if not bases:
+        return
+    body = json.dumps(rec).encode()
+    last = None
+    for base in bases:
+        try:
+            req = urllib.request.Request(
+                base + "/api/ingest/kvpool", data=body,
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).read()
+            _REP_ERR["msg"] = None
+            return
+        except Exception as e:
+            last = e
+    msg = str(last)[:200]
+    if msg != _REP_ERR["msg"] or time.time() - _REP_ERR["ts"] > 1800:
+        _REP_ERR["msg"] = msg
+        _REP_ERR["ts"] = time.time()
+        log("WARN naswatch report failed: %s" % msg)
 
 
 def load_state():
@@ -591,6 +704,7 @@ def main():
     if not os.path.ismount(MOUNT):
         log("FATAL %s is not a mountpoint — the KV pool filesystem is not mounted; "
             "check fstab/mount (systemd keeps retrying via Restart=always)" % MOUNT)
+        report_state(False)
         sys.exit(1)
     if not os.path.isdir(ROOT):
         MONITOR_ONLY = True
@@ -648,10 +762,12 @@ def main():
                         add_subtree(fd, watches)
             check("event" if r else "heartbeat")
             maybe_snapshot()
+            report_state()
         else:
             time.sleep(HB)
             check("heartbeat")
             maybe_snapshot()
+            report_state()
 
 
 if __name__ == "__main__":

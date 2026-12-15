@@ -29,7 +29,8 @@ blocks for the whole prompt before emitting the first token. For a repeated or
 long prompt, that work is wasted if the blocks are gone.
 
 On the reference deployment (Qwen4-35B-A3B-NVFP4 on 4×V100, disk tier on a
-2×16 GB Optane PMem RAID-0), serving a repeated long-context prompt:
+4×16 GB Optane PMem RAID-0, 53.6 GB usable), serving a repeated long-context
+prompt:
 
 | | cold (prefill) | warm (cached) |
 |---|---|---|
