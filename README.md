@@ -6,11 +6,14 @@ watermark watchdog, structured telemetry, and one-shot portability scripts.
 
 [中文文档](README.zh.md)
 
-> **Experimental (v0.2.0-exp, pre-release): KV reuse patch set.**
+> **Experimental (v0.3.0-exp, pre-release): KV reuse patch set.**
 > The stock disk tier is write-only — it wrote 1187 GB in 24.7 h and read back
 > 40 GB. `patches/` contains the vLLM changes we run to fix that (write
 > admission, Mamba state cascade, a pin list for the evictor) plus the numbers
 > behind them: [docs/experimental-kv-reuse.md](docs/experimental-kv-reuse.md).
+> Latest measurement (v12, 96 min of live traffic): **10.6 % of external-tier
+> lookups hit**, 3.2 % of prompt tokens served from the tiers, disk writes down
+> from ~48 GB/h to 10 GB/h (≈8.4 years of Optane endurance instead of 1.7).
 > It is **not** a supported release — it patches vLLM internals and only fits
 > the build it was cut against. The rest of this README describes the stable
 > toolkit (pool setup, watchdog, verification), which is unchanged.

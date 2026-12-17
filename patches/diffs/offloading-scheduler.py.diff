@@ -1,5 +1,5 @@
---- scheduler_full.py	2026-12-16 07:08:06.305890917 +0000
-+++ scheduler_v5.py	2026-12-16 23:36:23.948358945 +0000
+--- a/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -372,6 +372,21 @@
              else None
          )

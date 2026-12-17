@@ -1,5 +1,5 @@
---- v1_kv_offload_tiering_spec.py	2026-12-16 04:38:37.355303417 +0000
-+++ tiering_spec.v2.py	2026-12-17 02:29:04.786282370 +0000
+--- a/v1/kv_offload/tiering/spec.py
++++ b/v1/kv_offload/tiering/spec.py
 @@ -167,6 +167,7 @@
                      primary_tier=primary,
                      secondary_tiers=tiers,

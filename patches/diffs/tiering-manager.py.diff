@@ -1,5 +1,5 @@
---- v1_kv_offload_tiering_manager.py	2026-12-16 04:38:37.355303417 +0000
-+++ v1_kv_offload_tiering_manager.v6.py	2026-12-17 02:29:04.786282370 +0000
+--- a/v1/kv_offload/tiering/manager.py
++++ b/v1/kv_offload/tiering/manager.py
 @@ -20,6 +20,9 @@
     protecting blocks from eviction until complete_read() is called
  """
@@ -38,7 +38,7 @@
          """
          self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
          self.secondary_tiers = secondary_tiers or []
-@@ -168,6 +178,81 @@
+@@ -168,6 +178,152 @@
              defaultdict(set)
          )
  
@@ -51,6 +51,20 @@
 +        # a block is admitted to the secondary tiers after it has been looked
 +        # up and found ready in the primary tier (_admit_min_hits times).
 +        self._admit_min_hits: int = int(os.environ.get("VLLM_KV_TIER_ADMIT_HITS", "1"))
++        # v11 (2026-12-17): attention-block write admission now uses the same
++        # decayed reuse score as the pin list (self._hit_stat, see _note_hit)
++        # instead of the raw _hot_hits counter.  Measured 12-17 17:00: 806 blocks
++        # admitted in 38 min, 82% of the hit-stat keys had been hit exactly once
++        # (a same-session continuation, never reused again) -> 40 GB written in
++        # 38 min for nothing.  With score >= 3 only ~18% of them qualify.
++        # Mamba state pages are NOT affected (they keep the _state_hit_gate
++        # rule -- the state page must be pre-placed, see the v7 note below).
++        # Set VLLM_KV_TIER_ADMIT_SCORE=0 to fall back to VLLM_KV_TIER_ADMIT_HITS.
++        self._admit_score: float = float(
++            os.environ.get("VLLM_KV_TIER_ADMIT_SCORE", "3.0")
++        )
++        self._admit_score_dropped: int = 0
++        self._admit_log_ts: float = 0.0
 +        # v4 (2026-12-17): Mamba state pages (group_idx >= this value) are
 +        # always cascaded to the secondary tiers, even with the write-admission
 +        # gate on. They are rare (a handful per request) and are the only way
@@ -60,8 +74,33 @@
 +        self._state_group_min: int = int(
 +            os.environ.get("VLLM_KV_TIER_STATE_GROUP_MIN", "1")
 +        )
++        # v7 (2026-12-17): gate the state-page cascade on reuse as well. Before
++        # this the state pages cascaded unconditionally and were 57% of all
++        # disk writes (23.75 of 41.9 GiB in a 64 min sample) while only a
++        # handful of chains were ever hit. With the gate a state page is
++        # persisted only after it has been reused from the primary tier (same
++        # _hot_hits counter as the attention blocks). The hit path already
++        # persists it via _note_primary_hit()/_flush_pending_cascade(), so no
++        # state is lost. Set VLLM_KV_TIER_STATE_HIT_GATE=0 to restore the
++        # unconditional state-page cascade (v4 behaviour).
++        # v12 (2026-12-17): default OFF.  With the gate on, the disk tier got
++        # no new state pages at all (12-17 17:22-17:47: 52 offers, 0 kept, newest
++        # state file 16:40) while the lookup needs one at the exact junction --
++        # 22 of 35 vetoes were group_zero for that reason.
++        self._state_hit_gate: bool = os.environ.get(
++            "VLLM_KV_TIER_STATE_HIT_GATE", "0"
++        ).strip().lower() not in ("0", "false", "no", "off", "")
++        self._gate_dropped: int = 0
++        self._gate_log_ts: float = 0.0
 +        self._hot_hits: dict[OffloadKey, int] = {}
 +        self._hot_hits_max: int = int(os.environ.get("VLLM_KV_TIER_HOT_MAX", "200000"))
++        # v8 (2026-12-17): the reuse proof for a Mamba state page is "some
++        # block with the same block hash was hit in the primary tier" (usually
++        # the full-attention block of the same chain), not "the state key
++        # itself was hit". A state page is the single point of failure for a
++        # prefix hit and only 1-2 exist per chain, so gating it on its own hit
++        # never fires: state never written -> never hit -> never written.
++        self._hot_hashes: dict[bytes, None] = {}
 +        self._pending_cascade: dict[OffloadKey, ReqContext] = {}
 +        self._cascade_inflight: set[OffloadKey] = set()
 +
@@ -72,8 +111,11 @@
 +        # reused are ranked by a decaying score and the evictor never touches
 +        # them.
 +        #   score += 1 per distinct-request hit, halved every _pin_half_life_s
-+        #   hit within _pin_grace_s   -> always kept (short-term grace)
-+        #   ranked by score           -> kept until _pin_budget_bytes is spent
++        #   cross += 1 when a hit lands >= _pin_cross_gap_s after the previous
++        #              one (a "came back later" hit)                     [v9]
++        #   cross >= _pin_cross_min   -> long-term memory region, ranked by
++        #                                score, budget capped             [v9]
++        #   hit within _pin_grace_s   -> always kept (default 0 = off)    [v9]
 +        #   no hit for _pin_max_age_s -> dropped from the list
 +        self._pin_file: str = os.environ.get(
 +            "VLLM_KV_TIER_PIN_FILE", "/mnt/nvme-kv/kv-1cat/_kv_pin.txt"
@@ -83,13 +125,36 @@
 +            os.environ.get("VLLM_KV_TIER_PIN_HALF_LIFE_S", "86400")
 +        )
 +        self._pin_grace_s: float = float(
-+            os.environ.get("VLLM_KV_TIER_PIN_GRACE_S", "7200")
++            os.environ.get("VLLM_KV_TIER_PIN_GRACE_S", "0")
++        )
++        # v9: the long-term-memory signal.  A hit that lands at least
++        # _pin_cross_gap_s after the previous hit on the same block counts as
++        # a "cross-gap" hit -- that is what a session coming back later looks
++        # like (measured p95 revisit gap = 101 min, only ~5% of revisits cross
++        # 30 min).  Blocks with cross >= _pin_cross_min go into the long-term
++        # region; everything else stays in the turnover region and is left to
++        # the atime LRU.
++        self._pin_cross_gap_s: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_CROSS_GAP_S", "1800")
++        )
++        self._pin_cross_min: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_CROSS_MIN", "1")
++        )
++        # v10: long-term-memory admission switched from the cross-gap counter
++        # to the decayed score itself (score >= _pin_score_min).  The cross-gap
++        # rule required a block to survive >= 30 min to ever fire, but the 32 GB
++        # host pool churns in ~21 min at today's write rate, so it never fired
++        # (measured: 0 keys with cross > 0 after 5 h of traffic).  score >= 2
++        # means "hit by >= 2 distinct requests and not decayed away yet" and
++        # needs no time window.
++        self._pin_score_min: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_SCORE_MIN", "3.0")
 +        )
 +        self._pin_max_age_s: float = float(
 +            os.environ.get("VLLM_KV_TIER_PIN_MAX_AGE_S", "259200")
 +        )
 +        self._pin_budget_bytes: float = (
-+            float(os.environ.get("VLLM_KV_TIER_PIN_BUDGET_GB", "15")) * 2**30
++            float(os.environ.get("VLLM_KV_TIER_PIN_BUDGET_GB", "12")) * 2**30
 +        )
 +        self._pin_interval_s: float = float(
 +            os.environ.get("VLLM_KV_TIER_PIN_INTERVAL_S", "300")
@@ -115,12 +180,18 @@
 +            self._pin_file = "%s_g%d%s" % (base, self._group_idx, ext)
 +            base, ext = os.path.splitext(self._pin_stat_file)
 +            self._pin_stat_file = "%s_g%d%s" % (base, self._group_idx, ext)
++        # v12 (2026-12-17): chain-aware pin selection.  Blocks reused together
++        # by one request belong to the same prefix chain; a chain is admitted
++        # to (or dropped from) the pin list as a whole -- a half-pinned prefix
++        # is worth nothing because the lookup needs every block from block 0.
++        self._chain_of: dict[bytes, int] = {}
++        self._chain_next: int = 1
 +        self._load_hit_stat()
 +
      def _next_job_id(self) -> JobId:
          """Generate a unique job ID for async transfer tracking."""
          job_id = self._job_id_counter
-@@ -221,6 +306,8 @@
+@@ -221,6 +377,8 @@
                      self.primary_tier.complete_read(
                          job_metadata.keys, job_metadata.req_context
                      )
@@ -129,16 +200,18 @@
  
      def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
          """
-@@ -247,6 +334,8 @@
+@@ -247,6 +405,10 @@
  
          primary_hit = self.primary_tier.lookup(key, req_context)
          if primary_hit is True:
-+            self._note_primary_hit(key, req_context)
++            # v11: score first, so the admission gate in _note_primary_hit
++            # sees this hit.
 +            self._note_hit(key, req_context)
++            self._note_primary_hit(key, req_context)
              return True
          if primary_hit is None:
              return None
-@@ -299,6 +388,9 @@
+@@ -299,6 +461,9 @@
              # rather than retrying indefinitely.
              return False
  
@@ -148,7 +221,7 @@
          store_spec = primary_write_result.store_spec
          assert isinstance(store_spec, CPULoadStoreSpec)
          # Defer submit_load to take_events(). Group by (tier, request) so each
-@@ -314,6 +406,225 @@
+@@ -314,6 +479,342 @@
          entry.block_ids.extend(store_spec.block_ids)
          return True
  
@@ -167,8 +240,35 @@
 +        else:
 +            hits += 1
 +        self._hot_hits[key] = hits
++        block_hash = get_offload_block_hash(key)
++        if block_hash not in self._hot_hashes:
++            if len(self._hot_hashes) >= self._hot_hits_max:
++                self._hot_hashes.pop(next(iter(self._hot_hashes)))
++            self._hot_hashes[block_hash] = None
++        admit = hits >= self._admit_min_hits
++        if self._admit_score > 0.0:
++            # v11: only persist blocks whose decayed reuse score has reached
++            # _admit_score (same metric the pin list ranks by).
++            st = self._hit_stat.get(key)
++            score = (
++                st[0] * 0.5 ** ((time.time() - st[1]) / self._pin_half_life_s)
++                if st is not None
++                else 0.0
++            )
++            admit = score >= self._admit_score
++            if not admit:
++                self._admit_score_dropped += 1
++                now_m = time.monotonic()
++                if now_m - self._admit_log_ts >= 60.0:
++                    logger.info(
++                        "KV_ADMIT_SCORE dropped_total=%d last_score=%.2f min=%.1f",
++                        self._admit_score_dropped,
++                        score,
++                        self._admit_score,
++                    )
++                    self._admit_log_ts = now_m
 +        if (
-+            hits >= self._admit_min_hits
++            admit
 +            and key not in self._pending_cascade
 +            and key not in self._cascade_inflight
 +        ):
@@ -247,11 +347,34 @@
 +        if st is None:
 +            if len(self._hit_stat) >= self._hit_stat_max:
 +                self._hit_stat.pop(next(iter(self._hit_stat)))
-+            self._hit_stat[key] = [1.0, now, now]
++            self._hit_stat[key] = [1.0, now, now, 0.0]
 +        else:
++            while len(st) < 4:
++                st.append(0.0)
++            gap = now - st[2]
 +            st[0] = st[0] * 0.5 ** ((now - st[1]) / self._pin_half_life_s) + 1.0
 +            st[1] = now
 +            st[2] = now
++            # v9: only a hit that comes back after a gap counts as long-term
++            if gap >= self._pin_cross_gap_s:
++                st[3] += 1.0
++
++    def _record_chain(self, keys) -> None:
++        """[v12] Remember which blocks one request reused together."""
++        if len(keys) < 2:
++            return
++        hashes = [get_offload_block_hash(k) for k in keys]
++        cid = 0
++        for h in hashes:
++            c = self._chain_of.get(h)
++            if c:
++                cid = c
++                break
++        if not cid:
++            cid = self._chain_next
++            self._chain_next += 1
++        for h in hashes:
++            self._chain_of[h] = cid
 +
 +    def _load_hit_stat(self) -> None:
 +        """Restore the hit ranking from the previous engine run."""
@@ -266,7 +389,14 @@
 +            try:
 +                h, g = k.rsplit(":", 1)
 +                key = make_offload_key(bytes.fromhex(h), int(g))
-+                self._hit_stat[key] = [float(v[0]), float(v[1]), float(v[2])]
++                st = [float(v[0]), float(v[1]), float(v[2])]
++                st.append(float(v[3]) if len(v) > 3 else 0.0)
++                self._hit_stat[key] = st
++                if len(v) > 4 and v[4]:
++                    cid = int(v[4])
++                    self._chain_of[bytes.fromhex(h)] = cid
++                    if cid >= self._chain_next:
++                        self._chain_next = cid + 1
 +            except Exception:
 +                continue
 +        logger.info("KV_PIN_LOAD grp=%s n=%d", self._group_idx, len(self._hit_stat))
@@ -278,7 +408,9 @@
 +                continue
 +            raw["%s:%d" % (get_offload_block_hash(key).hex(),
 +                           get_offload_group_idx(key))] = [
-+                round(st[0], 4), round(st[1], 3), round(st[2], 3)
++                round(st[0], 4), round(st[1], 3), round(st[2], 3),
++                round(st[3] if len(st) > 3 else 0.0, 1),
++                self._chain_of.get(get_offload_block_hash(key), 0),
 +            ]
 +        tmp = self._pin_stat_file + ".tmp"
 +        with open(tmp, "w") as f:
@@ -298,10 +430,58 @@
 +        except Exception as exc:  # bookkeeping must never break the engine
 +            logger.info("KV_PIN_ERR %s", exc)
 +
++    def _write_state_pin_list(self, now: float) -> None:
++        """[v12] A Mamba state pin list is a copy of the full-attention one.
++
++        A state page is pinned whenever the attention blocks of the same chain
++        are pinned, regardless of its own score: the junction state is what the
++        sparse-group lookup needs, and a chain pinned without it is vetoed by
++        the group_zero rule (12-17 17:47 run: 162 attention blocks pinned, the
++        only state page above the score threshold belonged to another chain).
++        """
++        base, ext = os.path.splitext(self._pin_file)
++        tail = "_g%d" % (self._group_idx or 0)
++        g0_file = (
++            base[: -len(tail)] + "_g0" + ext
++            if base.endswith(tail)
++            else self._pin_file
++        )
++        hashes: list[str] = []
++        try:
++            with open(g0_file, "r") as f:
++                for ln in f:
++                    ln = ln.strip()
++                    if ln and not ln.startswith("#"):
++                        hashes.append(ln)
++        except OSError:
++            hashes = []
++        tmp = self._pin_file + ".tmp"
++        with open(tmp, "w") as f:
++            f.write(
++                "# kv pin list ts=%s longterm=%d grace=0 pinned=%d"
++                " pinned_gb=0.00 total=%d\n"
++                % (time.strftime("%Y-%m-%dT%H:%M:%S"), len(hashes),
++                   len(hashes), len(hashes))
++            )
++            for h in hashes:
++                f.write(h + "\n")
++        os.replace(tmp, self._pin_file)
++        self._save_hit_stat(now)
++        logger.info(
++            "KV_PIN grp=%s longterm=%d grace=%d pinned=%d pinned_gb=%.2f"
++            " total=%d",
++            self._group_idx, len(hashes), 0, len(hashes), 0.0, len(hashes),
++        )
++
 +    def _write_pin_list(self, now: float) -> None:
 +        tier = self.secondary_tiers[0]
 +        fm = getattr(tier, "file_mapper", None)
 +        if fm is None:
++            return
++
++        # [v12] Mamba state groups follow their chain instead of the score.
++        if self._group_idx is not None and self._group_idx >= self._state_group_min:
++            self._write_state_pin_list(now)
 +            return
 +
 +        dead = [k for k, st in self._hit_stat.items()
@@ -310,7 +490,7 @@
 +            self._hit_stat.pop(k, None)
 +
 +        half = self._pin_half_life_s
-+        rows: list[tuple[float, float, str, int]] = []
++        rows: list[tuple[float, float, str, int, float]] = []
 +        seen_hash: set[str] = set()
 +        for key, st in self._hit_stat.items():
 +            age = now - st[2]
@@ -319,46 +499,55 @@
 +                continue
 +            seen_hash.add(h)
 +            score = st[0] * 0.5 ** ((now - st[1]) / half)
++            cross = st[3] if len(st) > 3 else 0.0
 +            try:
 +                size = os.stat(fm.get_file_name(key)).st_size
 +            except OSError:
 +                continue  # not on disk (never written, or already evicted)
-+            rows.append((score, age, h, size))
++            rows.append((score, age, h, size, cross))
 +        rows.sort(key=lambda r: r[0], reverse=True)
 +
 +        keep: set[str] = set()
 +        grace_n = 0
++        longterm_n = 0
 +        cand: list[tuple[float, str, int]] = []
-+        for score, age, h, size in rows:
-+            if age <= self._pin_grace_s:
++        for score, age, h, size, cross in rows:
++            if self._pin_grace_s > 0 and age <= self._pin_grace_s:
 +                keep.add(h)
 +                grace_n += 1
-+            else:
++            elif score >= self._pin_score_min:            # [v10]
++                longterm_n += 1
 +                cand.append((score, h, size))
 +
++        # [v12] admit whole chains instead of whole equal-score groups: a
++        # prefix chain is worthless when only part of it is pinned, and an
++        # equal score is not a chain (12-17 17:47: 143 blocks tied at exactly
++        # 3.0 were skipped as one group, pin used 7.4 of 12 GB).
++        chains: dict[str, list] = {}
++        for score, h, size in cand:
++            cid = self._chain_of.get(bytes.fromhex(h))
++            ckey = ("c%d" % cid) if cid else ("s" + h)
++            chains.setdefault(ckey, []).append((score, h, size))
++        order = sorted(
++            chains.values(), key=lambda m: sum(x[0] for x in m), reverse=True
++        )
 +        pin_n = 0
 +        pin_bytes = 0
-+        i = 0
-+        while i < len(cand):
-+            # take a whole equal-score group so a prefix chain is never split
-+            j = i + 1
-+            s = cand[i][0]
-+            while j < len(cand) and cand[j][0] == s:
-+                j += 1
-+            gsize = sum(r[2] for r in cand[i:j])
++        for members in order:
++            gsize = sum(m[2] for m in members)
 +            if pin_bytes + gsize > self._pin_budget_bytes:
-+                break
++                continue
 +            pin_bytes += gsize
-+            pin_n += j - i
-+            keep.update(r[1] for r in cand[i:j])
-+            i = j
++            pin_n += len(members)
++            keep.update(m[1] for m in members)
 +
 +        tmp = self._pin_file + ".tmp"
 +        with open(tmp, "w") as f:
 +            f.write(
-+                "# kv pin list ts=%s grace=%d pinned=%d pinned_gb=%.2f total=%d\n"
-+                % (time.strftime("%Y-%m-%dT%H:%M:%S"), grace_n, pin_n,
-+                   pin_bytes / 2**30, len(keep))
++                "# kv pin list ts=%s longterm=%d grace=%d pinned=%d"
++                " pinned_gb=%.2f total=%d\n"
++                % (time.strftime("%Y-%m-%dT%H:%M:%S"), longterm_n, grace_n,
++                   pin_n, pin_bytes / 2**30, len(keep))
 +            )
 +            for h in sorted(keep):
 +                f.write(h + "\n")
@@ -368,13 +557,14 @@
 +
 +        if keep != self._pin_last_set:
 +            self._pin_last_set = keep
-+            logger.info("KV_PIN grp=%s grace=%d pinned=%d pinned_gb=%.2f total=%d",
-+                        self._group_idx, grace_n, pin_n, pin_bytes / 2**30, len(keep))
++        logger.info("KV_PIN grp=%s longterm=%d grace=%d pinned=%d pinned_gb=%.2f"
++                    " total=%d", self._group_idx, longterm_n, grace_n, pin_n,
++                    pin_bytes / 2**30, len(keep))
 +
      def _flush_pending_promotions(self) -> None:
          """Submit one batched submit_load() per (tier, request).
  
-@@ -505,13 +816,35 @@
+@@ -505,13 +1006,60 @@
              # If GPU→Primary transfer failed, don't cascade to secondary tiers
              return
  
@@ -389,9 +579,34 @@
 +            # vetoed, so attention blocks already on disk can never be used.
 +            # Set VLLM_KV_TIER_ADMIT_HITS=0 to restore the stock behaviour
 +            # (cascade every evicted block to all secondary tiers).
-+            keys = [
++            state_keys = [
 +                k for k in keys if get_offload_group_idx(k) >= self._state_group_min
 +            ]
++            dropped = 0
++            if self._state_hit_gate:
++                # v7/v8 (2026-12-17): Mamba state pages are gated on reuse too,
++                # but the proof is the block hash (see _hot_hashes), not the
++                # state key itself — gating on the state key's own hit never
++                # fires and freezes the disk tier.
++                keys = [
++                    k
++                    for k in state_keys
++                    if get_offload_block_hash(k) in self._hot_hashes
++                ]
++                dropped = len(state_keys) - len(keys)
++            else:
++                keys = state_keys
++            if dropped:
++                self._gate_dropped += dropped
++                now = time.monotonic()
++                if now - self._gate_log_ts >= 60.0:
++                    logger.info(
++                        "KV_STATE_GATE dropped=%d total_dropped=%d kept=%d",
++                        dropped,
++                        self._gate_dropped,
++                        len(keys),
++                    )
++                    self._gate_log_ts = now
 +            if not keys:
 +                return
 +
@@ -411,7 +626,7 @@
  
              # Submit async store job: primary→secondary
              job_id = self._next_job_id()
-@@ -520,13 +853,19 @@
+@@ -520,13 +1068,19 @@
              assert isinstance(primary_blocks_spec, CPULoadStoreSpec)
              job_metadata = JobMetadata(
                  job_id=job_id,
@@ -432,15 +647,17 @@
              tier.submit_store(job_metadata)
  
          # Note: The async transfers are now in flight. Their completion is
-@@ -556,6 +895,7 @@
+@@ -556,6 +1110,9 @@
          for tier in self.secondary_tiers:
              tier.on_request_finished(req_context)
          self._request_level_tiers.pop(req_context.req_id, None)
-+        self._req_hit_keys.pop(req_context.req_id, None)
++        hit_keys = self._req_hit_keys.pop(req_context.req_id, None)
++        if hit_keys:
++            self._record_chain(hit_keys)
  
      def take_events(self) -> Iterable[OffloadingEvent]:
          """
-@@ -579,6 +919,8 @@
+@@ -579,6 +1136,8 @@
          self._maybe_process_finished_jobs()
  
          self._flush_pending_promotions()
