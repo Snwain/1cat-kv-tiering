@@ -1,0 +1,10 @@
+--- v1_kv_offload_tiering_spec.py	2026-12-16 04:38:37.355303417 +0000
++++ tiering_spec.v2.py	2026-12-17 02:29:04.786282370 +0000
+@@ -167,6 +167,7 @@
+                     primary_tier=primary,
+                     secondary_tiers=tiers,
+                     enable_events=enable_events,
++                    group_idx=group,
+                 )
+             manager = GroupedCPUOffloadingManager(managers)
+             cleanup.pop_all()

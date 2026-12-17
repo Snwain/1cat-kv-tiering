@@ -6,6 +6,15 @@ watermark watchdog, structured telemetry, and one-shot portability scripts.
 
 [中文文档](README.zh.md)
 
+> **Experimental (v0.2.0-exp, pre-release): KV reuse patch set.**
+> The stock disk tier is write-only — it wrote 1187 GB in 24.7 h and read back
+> 40 GB. `patches/` contains the vLLM changes we run to fix that (write
+> admission, Mamba state cascade, a pin list for the evictor) plus the numbers
+> behind them: [docs/experimental-kv-reuse.md](docs/experimental-kv-reuse.md).
+> It is **not** a supported release — it patches vLLM internals and only fits
+> the build it was cut against. The rest of this README describes the stable
+> toolkit (pool setup, watchdog, verification), which is unchanged.
+
 ## The problem
 
 OneCat Studio's engine caches KV blocks in three tiers: **GPU VRAM → host RAM
@@ -53,7 +62,9 @@ correctness**, it only costs a re-prefill. Full design:
 | `kv-pool-watchdog.py` | dependency-free daemon: inotify + heartbeat, evict LRU blocks at 80% → 60%, JSONL telemetry, `--report` churn analysis, `--doctor` full-chain self-diagnosis, optional pool-health push (`NASWATCH_URL`) |
 | `install.sh` / `uninstall.sh` | watchdog systemd service install/removal (env knobs: `MOUNT`, `KV_ROOT`, `HIGH_PCT`, `LOW_PCT`, ...) |
 | `verify-kv-tier.py` | cold-vs-warm TTFT + cached-token measurement with PASS/PARTIAL/FAIL verdict |
-| `docs/` | [architecture](docs/architecture.md) · [porting](docs/porting.md) · [tuning](docs/tuning.md) · [telemetry](docs/telemetry.md) |
+| `patches/` | **experimental**: vLLM tiering patches (write admission, state cascade, pin list) + diffs + `apply-patches.sh` |
+| `tools/kv-reuse-audit.py` | **experimental**: how much of the KV cache is actually reused (by_source split, external hits, disk read/write, pin list) |
+| `docs/` | [architecture](docs/architecture.md) · [porting](docs/porting.md) · [tuning](docs/tuning.md) · [telemetry](docs/telemetry.md) · **[experimental KV reuse](docs/experimental-kv-reuse.md)** |
 
 ## Quickstart — port it to your machine in five commands
 

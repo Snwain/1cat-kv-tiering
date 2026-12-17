@@ -1,0 +1,149 @@
+--- scheduler_full.py	2026-12-16 07:08:06.305890917 +0000
++++ scheduler_v5.py	2026-12-16 23:36:23.948358945 +0000
+@@ -372,6 +372,21 @@
+             else None
+         )
+ 
++        logger.info(
++            "KV_LOOKUP_GROUPS cfg=%s align=%s eagle_shift=%s lookup_groups=%s",
++            [
++                (
++                    gc.group_idx,
++                    gc.offloaded_block_size,
++                    gc.sliding_window_size_in_blocks,
++                )
++                for gc in self.config.kv_group_configs
++            ],
++            self._mamba_align_size,
++            self._eagle_state_shift,
++            self._lookup_groups,
++        )
++
+         self._req_status: dict[ReqId, RequestOffloadState] = {}
+         self._current_batch_load_jobs: dict[int, TransferJob] = {}
+         self._current_batch_jobs_to_flush: set[int] = set()
+@@ -539,6 +554,16 @@
+                 )
+                 if max_hit_size_tokens - num_computed_tokens < offloaded_block_size:
+                     # we can only load less than a block, better skip
++                    logger.info(
++                        "KV_LOOKUP_VETO req=%s why=maxhit_lt_block grp=%s maxhit=%d"
++                        " ncomp=%d blk=%d nkeys=%d",
++                        req_status.req.request_id,
++                        group_idx,
++                        max_hit_size_tokens,
++                        num_computed_tokens,
++                        offloaded_block_size,
++                        len(offload_keys),
++                    )
+                     return 0
+ 
+                 num_blocks = min(
+@@ -563,7 +588,26 @@
+                         sliding_window_size_in_blocks,
+                         req_status.req_context,
+                     )
++                logger.info(
++                    "KV_LOOKUP req=%s grp=%s sw=%s start=%d nkeys=%d hit=%s"
++                    " ncomp=%d maxhit=%d",
++                    req_status.req.request_id,
++                    group_idx,
++                    sliding_window_size_in_blocks,
++                    start_block_idx,
++                    len(offload_keys),
++                    num_hit_blocks,
++                    num_computed_tokens,
++                    max_hit_size_tokens,
++                )
+                 if num_hit_blocks == 0:
++                    logger.info(
++                        "KV_LOOKUP_VETO req=%s why=group_zero grp=%s sw=%s start=%d",
++                        req_status.req.request_id,
++                        group_idx,
++                        sliding_window_size_in_blocks,
++                        start_block_idx,
++                    )
+                     return 0
+ 
+                 if num_hit_blocks is None:
+@@ -600,6 +644,14 @@
+                 new_num_hit_tokens = max_hit_size_tokens - num_computed_tokens
+                 if new_num_hit_tokens < offloaded_block_size:
+                     # we can only load less than a block, better skip
++                    logger.info(
++                        "KV_LOOKUP_VETO req=%s why=newhit_lt_block grp=%s newhit=%d"
++                        " blk=%d",
++                        req_status.req.request_id,
++                        group_idx,
++                        new_num_hit_tokens,
++                        offloaded_block_size,
++                    )
+                     return 0
+ 
+                 if new_num_hit_tokens < num_hit_tokens:
+@@ -648,6 +700,12 @@
+                     )
+                     return None
+ 
++        logger.info(
++            "KV_LOOKUP_DONE req=%s hit=%d gpu_hit=%d",
++            req_status.req.request_id,
++            num_hit_tokens,
++            num_computed_tokens,
++        )
+         logger.debug(
+             "Request %s hit %s offloaded tokens after %s GPU hit tokens",
+             req_status.req.request_id,
+@@ -1077,6 +1135,13 @@
+                     if entry[0] != group_idx or entry[2] != boundary_tokens
+                 ]
+                 pending.append((group_idx, block_id, boundary_tokens))
++                logger.info(
++                    "KV_BSTATE_OFFER req=%s grp=%d block=%d tokens=%d",
++                    req_id,
++                    group_idx,
++                    block_id,
++                    boundary_tokens,
++                )
+ 
+     def _drop_pending_boundary_offloads(
+         self, req_status: RequestOffloadState, reason: str
+@@ -1140,6 +1205,12 @@
+                     boundary_tokens > num_offloadable_tokens
+                     or boundary_tokens % group_config.offloaded_block_size != 0
+                 ):
++                    logger.info(
++                        "KV_BSTATE_SKIP req=%s grp=%d tokens=%d why=cap_or_align",
++                        req_id,
++                        group_idx,
++                        boundary_tokens,
++                    )
+                     continue
+ 
+                 offload_block_idx = (
+@@ -1147,6 +1218,12 @@
+                 )
+                 group_state = req_status.group_states[group_idx]
+                 if offload_block_idx >= len(group_state.offload_keys):
++                    logger.info(
++                        "KV_BSTATE_SKIP req=%s grp=%d tokens=%d why=no_key",
++                        req_id,
++                        group_idx,
++                        boundary_tokens,
++                    )
+                     continue
+                 offload_key = group_state.offload_keys[offload_block_idx]
+                 store_output = self.manager.prepare_store(
+@@ -1164,6 +1241,12 @@
+                 keys_to_store = set(store_output.keys_to_store)
+                 if not keys_to_store:
+                     continue
++                logger.info(
++                    "KV_BSTATE_STORE req=%s grp=%d tokens=%d",
++                    req_id,
++                    group_idx,
++                    boundary_tokens,
++                )
+                 assert keys_to_store == {offload_key}
+ 
+                 job_id = self._generate_job_id()

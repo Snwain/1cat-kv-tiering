@@ -1,0 +1,56 @@
+--- v1_kv_offload_tiering_fs_manager.py	2026-12-16 04:38:37.355303417 +0000
++++ v1_kv_offload_tiering_fs_manager.patched.py	2026-12-16 04:41:27.203277023 +0000
+@@ -18,7 +18,8 @@
+ import functools
+ import json
+ import os
+-from collections.abc import Iterable
++import time
++from collections.abc import Collection, Iterable
+ from typing import TYPE_CHECKING
+ 
+ from vllm.logger import init_logger
+@@ -101,6 +102,14 @@
+             thread_name_prefix="vllm_kv_py_fs",
+         )
+ 
++        # atime refresh bookkeeping for touch() (rate limited: atime only
++        # needs minute-level resolution for the eviction ordering)
++        self._last_touch: dict[OffloadKey, float] = {}
++        self._last_touch_max: int = 200_000
++        self._touch_interval_s: float = float(
++            os.environ.get("VLLM_KV_TIER_TOUCH_INTERVAL_S", "300")
++        )
++
+     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+         return RequestOffloadingContext()
+ 
+@@ -109,6 +118,28 @@
+     ) -> bool | None:
+         return os.path.exists(self.file_mapper.get_file_name(key))
+ 
++    def touch(
++        self, keys: Collection[OffloadKey], req_context: ReqContext | None = None
++    ) -> None:
++        """Refresh the access time of block files that are still on disk.
++
++        The pool is evicted by an external watchdog that drops the
++        oldest-atime files, and the mount is relatime so the kernel does not
++        update atime on reads. Without this the eviction order is FIFO by
++        write time instead of LRU by last use.
++        """
++        now = time.time()
++        for key in keys:
++            if now - self._last_touch.get(key, 0.0) < self._touch_interval_s:
++                continue
++            if len(self._last_touch) >= self._last_touch_max:
++                self._last_touch.pop(next(iter(self._last_touch)))
++            self._last_touch[key] = now
++            try:
++                os.utime(self.file_mapper.get_file_name(key), (now, now))
++            except OSError:
++                pass
++
+     def submit_store(self, job_metadata: JobMetadata) -> None:
+         tasks = (
+             functools.partial(

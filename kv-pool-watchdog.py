@@ -15,6 +15,10 @@ Telemetry (structured JSONL, default /var/log/kv-pool-watchdog.jsonl):
 
 Env: MOUNT ROOT HIGH_PCT LOW_PCT LOG JLOG STATE_FILE DRY_RUN HEARTBEAT SNAP_INTERVAL
      NASWATCH_URL NASWATCH_FALLBACK (optional health push, off by default)
+     KEEP_STATE STATE_GROUP_MIN PIN_FILE (v2, experimental tiering patches:
+       never evict blocks the engine's pin list asks us to keep; and keep the
+       KEEP_STATE most recent state files per Mamba group directory; set
+       KEEP_STATE=0 to disable the state-file protection)
 CLI: --once   single check pass then exit (preview/testing)
      --report analyze the JSONL and print an optimization summary
      --doctor self-diagnosis: mount, ROOT, engine root_dir match, service,
@@ -28,6 +32,7 @@ comma-separated base URLs and every check pass POSTs pool health
 pool mount disappears — the failure mode where the engine silently writes KV
 blocks onto the root filesystem.
 """
+import glob
 import argparse
 import ctypes
 import datetime
@@ -50,6 +55,19 @@ STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/kv-pool-watchdog-state.json"
 DRY = os.environ.get("DRY_RUN", "") == "1"
 HB = float(os.environ.get("HEARTBEAT", "30"))
 SNAP = float(os.environ.get("SNAP_INTERVAL", "300"))
+
+# Protect Mamba/linear-attention boundary-state files (any KV group other than
+# the full-attention group 0) from LRU eviction: keep the KEEP_STATE most
+# recently used state files per group, and evict attention blocks first.
+# A boundary state is the key to a whole chain of blocks -- dropping it makes
+# every block behind it unhittable. KEEP_STATE=0 restores the old behaviour.
+KEEP_STATE = int(os.environ.get("KEEP_STATE", "24"))
+STATE_GROUP_MIN = int(os.environ.get("STATE_GROUP_MIN", "1"))
+# Keep-list published by the vLLM tiering manager (one block hash per line):
+# blocks that proved to be reused, ranked by a decaying score (2h grace,
+# 3-day drop, 15GB budget). Pinned files are never eviction candidates.
+# PIN_FILE="" disables the feature.
+PIN_FILE = os.environ.get("PIN_FILE", ROOT + "/_kv_pin.txt")
 # Optional pool-health push (off unless NASWATCH_URL is set): comma-separated base URLs.
 NASWATCH_URL = os.environ.get("NASWATCH_URL", "")
 NASWATCH_FALLBACK = tuple(u.strip() for u in os.environ.get("NASWATCH_FALLBACK", "").split(",") if u.strip())
@@ -228,10 +246,88 @@ def collect():
                 st = os.stat(p, follow_symlinks=False)
             except OSError:
                 continue
-            if statmod.S_ISREG(st.st_mode):
+            # only block files: skip _kv_pin.txt, *.tmp and config.json
+            if fn.endswith(".bin") and statmod.S_ISREG(st.st_mode):
                 out.append((st.st_atime, st.st_size, p))
     out.sort()
     return out
+
+
+def group_of(path):
+    """KV group index parsed from the ..._g<N>/ directory name, -1 if unknown."""
+    b = os.path.basename(os.path.dirname(path))
+    i = b.rfind("_g")
+    if i < 0:
+        return -1
+    try:
+        return int(b[i + 2:])
+    except ValueError:
+        return -1
+
+
+def load_pin_hashes():
+    """Block hashes the manager asked us to keep (empty set if unavailable).
+
+    The tiering manager runs one instance per KV group and each writes its own
+    list (_kv_pin_g0.txt, _kv_pin_g2.txt, ...), so merge every pin file found
+    under ROOT. PIN_FILE is kept for the single-list case.
+    """
+    paths = []
+    if PIN_FILE:
+        paths.append(PIN_FILE)
+    try:
+        paths.extend(sorted(glob.glob(ROOT + "/_kv_pin*.txt")))
+    except Exception:
+        pass
+    pins = set()
+    for p in paths:
+        try:
+            with open(p, "r") as f:
+                pins.update(ln.strip() for ln in f
+                            if ln.strip() and not ln.startswith("#"))
+        except OSError:
+            continue
+    return pins
+
+
+def apply_pins(cands):
+    """Drop pinned files from the eviction candidates.
+
+    The pin list is written by the vLLM tiering manager: blocks that were
+    actually reused (decaying score, 2h grace, 3-day drop, byte budget).
+    They stay on disk until the manager unpins them.
+    """
+    pins = load_pin_hashes()
+    if not pins:
+        return cands, 0
+    out, kept = [], 0
+    for c in cands:
+        if os.path.basename(c[2])[:-4] in pins:
+            kept += 1
+        else:
+            out.append(c)
+    return out, kept
+
+
+def partition(cands):
+    """Eviction order: attention blocks first (oldest atime first), then state
+    files -- and only those beyond the KEEP_STATE most recently used per group."""
+    if KEEP_STATE <= 0:
+        return cands, 0
+    first, states = [], []
+    for c in cands:
+        (states if group_of(c[2]) >= STATE_GROUP_MIN else first).append(c)
+    states.sort(key=lambda c: c[0], reverse=True)
+    kept, evictable = {}, []
+    for c in states:
+        g = group_of(c[2])
+        n = kept.get(g, 0)
+        if n < KEEP_STATE:
+            kept[g] = n + 1
+        else:
+            evictable.append(c)
+    evictable.sort(key=lambda c: c[0])
+    return first + evictable, len(states) - len(evictable)
 
 
 def prune_empty_dirs():
@@ -292,7 +388,9 @@ def evict(reason):
     now = time.time()
     pct, used, avail = usage_pct()
     denom = used + avail
-    cands = collect()
+    raw = collect()
+    cands0, pin_kept = apply_pins(raw)
+    cands, state_kept = partition(cands0)
     last_ev = STATE.get("last_evict_end")
     cycle_s = round(now - last_ev["ts"]) if last_ev else None
     growth_gb = round(used / 2**30 - last_ev["used_gb"], 2) if last_ev else None
@@ -302,6 +400,8 @@ def evict(reason):
 
     if not cands:
         log("PASS_START reason=%s before=%.1f%% used=%.1fG" % (reason, pct, used / 2**30))
+        if pin_kept:
+            log("PASS_PIN pin_kept=%d note=all_remaining_files_are_pinned" % pin_kept)
         if pct > HIGH:
             loud_no_candidates(pct, used / 2**30, reason)
         else:
@@ -314,9 +414,10 @@ def evict(reason):
         return
 
     log("PASS_START reason=%s before=%.1f%% used=%.1fG" % (reason, pct, used / 2**30))
-    log("PASS_COLLECT candidates=%d total=%.1fG oldest_atime=%s" % (
+    log("PASS_COLLECT candidates=%d total=%.1fG oldest_atime=%s state_kept=%d pin_kept=%d" % (
         len(cands), sum(c[1] for c in cands) / 2**30,
-        datetime.datetime.fromtimestamp(cands[0][0]).isoformat(timespec="seconds")))
+        datetime.datetime.fromtimestamp(cands[0][0]).isoformat(timespec="seconds"),
+        state_kept, pin_kept))
 
     # simulate cutoff with CONSTANT denominator (deleted bytes move used->avail)
     cutoff, cum, sim_used = len(cands), 0, used
@@ -772,3 +873,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

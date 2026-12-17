@@ -6,6 +6,14 @@
 
 [English](README.md)
 
+> **试验版（v0.2.0-exp，预发布）：KV 复用补丁集。**
+> 原版磁盘层基本是「只写不读」——24.7 小时写进去 1187 GB，读回来 40 GB。
+> `patches/` 是我们为修这个问题跑的 vLLM 改动（写准入、Mamba 状态级联、
+> 给淘汰器看的 pin 清单）和对应的实测数据：
+> [docs/experimental-kv-reuse.md](docs/experimental-kv-reuse.md)。
+> **不是正式发布**——它改的是 vLLM 内部实现，只适配切补丁时的那个构建。
+> 本 README 其余部分讲的是稳定的那套工具（建池、看门狗、验收），没有变化。
+
 ## 要解决的问题
 
 引擎的 KV 缓存分三级：**显存 → 内存 → 磁盘**。显存太小、内存金贵，而手里
@@ -49,7 +57,9 @@ re-prefill。完整设计见 [docs/architecture.md](docs/architecture.md)。
 | `kv-pool-watchdog.py` | 零依赖守护进程：inotify + 心跳，80% → 60% 水位按 atime 驱逐 LRU 块，JSONL 遥测，`--report` 空转分析，`--doctor` 全链路自检、可选池健康上报（`NASWATCH_URL`） |
 | `install.sh` / `uninstall.sh` | 看门狗 systemd 服务装卸（环境变量旋钮：`MOUNT`、`KV_ROOT`、`HIGH_PCT`、`LOW_PCT` 等） |
 | `verify-kv-tier.py` | 冷/热两轮 TTFT + 命中 token 实测，给出 PASS / PARTIAL / FAIL 判定 |
-| `docs/` | [体系结构](docs/architecture.md) · [移植指南](docs/porting.md) · [调参](docs/tuning.md) · [遥测 schema](docs/telemetry.md) |
+| `patches/` | **试验版**：vLLM tiering 补丁（写准入、状态级联、pin 清单）+ diff + `apply-patches.sh` |
+| `tools/kv-reuse-audit.py` | **试验版**：KV 到底被复用了多少（by_source 拆分、外部命中、盘读写量、pin 清单） |
+| `docs/` | [体系结构](docs/architecture.md) · [移植指南](docs/porting.md) · [调参](docs/tuning.md) · [遥测 schema](docs/telemetry.md) · **[试验版 KV 复用](docs/experimental-kv-reuse.md)** |
 
 ## 快速开始——五条命令移植到你的机器
 

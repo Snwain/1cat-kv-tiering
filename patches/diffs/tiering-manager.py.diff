@@ -1,0 +1,451 @@
+--- v1_kv_offload_tiering_manager.py	2026-12-16 04:38:37.355303417 +0000
++++ v1_kv_offload_tiering_manager.v6.py	2026-12-17 02:29:04.786282370 +0000
+@@ -20,6 +20,9 @@
+    protecting blocks from eviction until complete_read() is called
+ """
+ 
++import json
++import os
++import time
+ from collections import defaultdict
+ from collections.abc import Collection, Iterable, Sequence
+ from dataclasses import dataclass, field
+@@ -29,6 +32,9 @@
+ from vllm.logger import init_logger
+ from vllm.v1.kv_offload.base import (
+     LoadStoreSpec,
++    get_offload_block_hash,
++    make_offload_key,
++    get_offload_group_idx,
+     OffloadingEvent,
+     OffloadingManager,
+     OffloadKey,
+@@ -127,6 +133,7 @@
+         primary_tier: CPUPrimaryTierOffloadingManager,
+         secondary_tiers: list[SecondaryTierManager] | None = None,
+         enable_events: bool = False,
++        group_idx: int | None = None,
+     ):
+         """
+         Initialize the TieringOffloadingManager.
+@@ -136,6 +143,9 @@
+             secondary_tiers: List of secondary tier managers (e.g., Storage,
+                             Network). Can be None or empty list.
+             enable_events: Whether to track offloading events
++            group_idx: KV cache group this manager owns, when the offload pool is
++                partitioned by group. Used to give every per-group manager its
++                own pin/stat files instead of clobbering a single shared file.
+         """
+         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
+         self.secondary_tiers = secondary_tiers or []
+@@ -168,6 +178,81 @@
+             defaultdict(set)
+         )
+ 
++        # --- write admission for secondary tiers (patch, 2026-12-16) ---
++        # By default every block evicted from GPU is cascaded to ALL secondary
++        # tiers, so the write stream equals the whole GPU->CPU offload volume.
++        # With a disk tier that is only ~2x the GPU pool this collapses the
++        # retention window to minutes and turns the disk into a write-only
++        # device. Instead, only persist blocks that have proven to be reused:
++        # a block is admitted to the secondary tiers after it has been looked
++        # up and found ready in the primary tier (_admit_min_hits times).
++        self._admit_min_hits: int = int(os.environ.get("VLLM_KV_TIER_ADMIT_HITS", "1"))
++        # v4 (2026-12-17): Mamba state pages (group_idx >= this value) are
++        # always cascaded to the secondary tiers, even with the write-admission
++        # gate on. They are rare (a handful per request) and are the only way
++        # an external prefix hit can ever succeed: without the junction state
++        # the sparse-group lookup returns 0 and the whole lookup is vetoed.
++        # Set VLLM_KV_TIER_STATE_GROUP_MIN to a huge value to disable.
++        self._state_group_min: int = int(
++            os.environ.get("VLLM_KV_TIER_STATE_GROUP_MIN", "1")
++        )
++        self._hot_hits: dict[OffloadKey, int] = {}
++        self._hot_hits_max: int = int(os.environ.get("VLLM_KV_TIER_HOT_MAX", "200000"))
++        self._pending_cascade: dict[OffloadKey, ReqContext] = {}
++        self._cascade_inflight: set[OffloadKey] = set()
++
++        # --- pin list: decaying reuse score -> keep-list for the evictor ---
++        # (2026-12-17) The disk tier is only ~2x the GPU pool, so the evictor
++        # keeps the most recent traffic and every reused chain is gone before
++        # it comes back. Publish a keep-list instead: blocks that proved to be
++        # reused are ranked by a decaying score and the evictor never touches
++        # them.
++        #   score += 1 per distinct-request hit, halved every _pin_half_life_s
++        #   hit within _pin_grace_s   -> always kept (short-term grace)
++        #   ranked by score           -> kept until _pin_budget_bytes is spent
++        #   no hit for _pin_max_age_s -> dropped from the list
++        self._pin_file: str = os.environ.get(
++            "VLLM_KV_TIER_PIN_FILE", "/mnt/nvme-kv/kv-1cat/_kv_pin.txt"
++        )
++        self._pin_enabled: bool = bool(self._pin_file)
++        self._pin_half_life_s: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_HALF_LIFE_S", "86400")
++        )
++        self._pin_grace_s: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_GRACE_S", "7200")
++        )
++        self._pin_max_age_s: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_MAX_AGE_S", "259200")
++        )
++        self._pin_budget_bytes: float = (
++            float(os.environ.get("VLLM_KV_TIER_PIN_BUDGET_GB", "15")) * 2**30
++        )
++        self._pin_interval_s: float = float(
++            os.environ.get("VLLM_KV_TIER_PIN_INTERVAL_S", "300")
++        )
++        self._hit_stat: dict[OffloadKey, list] = {}
++        self._hit_stat_max: int = int(
++            os.environ.get("VLLM_KV_TIER_HIT_STAT_MAX", "200000")
++        )
++        self._req_hit_keys: dict[str, set] = {}
++        self._req_hit_keys_max: int = 4096
++        self._pin_stat_file: str = os.environ.get(
++            "VLLM_KV_TIER_PIN_STAT_FILE", "/mnt/nvme-kv/kv-1cat/_kv_hitstat.json"
++        )
++        self._last_pin_write: float = 0.0
++        self._pin_last_set: set[str] = set()
++        # The offload pool is partitioned per KV group, so several
++        # TieringOffloadingManager instances live in the same process. Each one
++        # writes its own pin list; a shared file would be clobbered by whichever
++        # group happens to write last (and groups without hits would erase it).
++        self._group_idx: int | None = group_idx
++        if self._group_idx is not None:
++            base, ext = os.path.splitext(self._pin_file)
++            self._pin_file = "%s_g%d%s" % (base, self._group_idx, ext)
++            base, ext = os.path.splitext(self._pin_stat_file)
++            self._pin_stat_file = "%s_g%d%s" % (base, self._group_idx, ext)
++        self._load_hit_stat()
++
+     def _next_job_id(self) -> JobId:
+         """Generate a unique job ID for async transfer tracking."""
+         job_id = self._job_id_counter
+@@ -221,6 +306,8 @@
+                     self.primary_tier.complete_read(
+                         job_metadata.keys, job_metadata.req_context
+                     )
++                    if self._cascade_inflight:
++                        self._cascade_inflight.difference_update(job_metadata.keys)
+ 
+     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
+         """
+@@ -247,6 +334,8 @@
+ 
+         primary_hit = self.primary_tier.lookup(key, req_context)
+         if primary_hit is True:
++            self._note_primary_hit(key, req_context)
++            self._note_hit(key, req_context)
+             return True
+         if primary_hit is None:
+             return None
+@@ -299,6 +388,9 @@
+             # rather than retrying indefinitely.
+             return False
+ 
++        # a block found on disk is a reuse hit for the pin ranking
++        self._note_hit(key, req_context)
++
+         store_spec = primary_write_result.store_spec
+         assert isinstance(store_spec, CPULoadStoreSpec)
+         # Defer submit_load to take_events(). Group by (tier, request) so each
+@@ -314,6 +406,225 @@
+         entry.block_ids.extend(store_spec.block_ids)
+         return True
+ 
++    def _note_primary_hit(self, key: OffloadKey, req_context: ReqContext) -> None:
++        """Record a primary-tier hit and queue the block for persistence.
++
++        Called from lookup() when the primary tier answers True. Blocks that
++        are never hit are never written to the secondary tiers.
++        """
++        hits = self._hot_hits.get(key)
++        if hits is None:
++            if len(self._hot_hits) >= self._hot_hits_max:
++                # bounded bookkeeping: drop the oldest entry
++                self._hot_hits.pop(next(iter(self._hot_hits)))
++            hits = 1
++        else:
++            hits += 1
++        self._hot_hits[key] = hits
++        if (
++            hits >= self._admit_min_hits
++            and key not in self._pending_cascade
++            and key not in self._cascade_inflight
++        ):
++            self._pending_cascade[key] = req_context
++
++    def _flush_pending_cascade(self) -> None:
++        """Persist reused blocks to the secondary tiers (write admission).
++
++        Called once per engine step from take_events(). Only blocks that were
++        hit in the primary tier are copied; blocks that were merely evicted
++        from GPU are dropped from the primary tier without touching the disk.
++        """
++        if not self._pending_cascade:
++            return
++        pending = self._pending_cascade
++        self._pending_cascade = {}
++        if not self.secondary_tiers:
++            return
++
++        for tier in self.secondary_tiers:
++            keys: list[OffloadKey] = []
++            req_context: ReqContext | None = None
++            for key, ctx in pending.items():
++                # the block must still be ready in the primary tier
++                if self.primary_tier.lookup(key, ctx) is not True:
++                    continue
++                # and must not already be present in this tier
++                if tier.lookup(key, ctx) is True:
++                    continue
++                keys.append(key)
++                req_context = ctx
++            if not keys or req_context is None:
++                continue
++
++            primary_blocks_spec = self.primary_tier.prepare_read(keys, req_context)
++            assert isinstance(primary_blocks_spec, CPULoadStoreSpec)
++            job_id = self._next_job_id()
++            job_metadata = JobMetadata(
++                job_id=job_id,
++                keys=keys,
++                block_ids=primary_blocks_spec.block_ids,
++                is_promotion=False,
++                req_context=req_context,
++            )
++            self._transfer_jobs[job_id] = job_metadata
++            self._cascade_inflight.update(keys)
++            logger.info(
++                "KV_ADMIT tier=%s keys=%d pending=%d req=%s",
++                type(tier).__name__,
++                len(keys),
++                len(pending),
++                getattr(req_context, "req_id", "?"),
++            )
++            tier.submit_store(job_metadata)
++
++    # --- pin list (2026-12-17) ------------------------------------------
++    def _note_hit(self, key: OffloadKey, req_context: ReqContext) -> None:
++        """Record one reuse hit for the pin ranking (deduped per request).
++
++        The score decays exponentially (half-life _pin_half_life_s) instead of
++        counting inside a fixed window, so a chain that stops being reused
++        sinks gradually rather than falling off a cliff at some hour mark.
++        """
++        req_id = getattr(req_context, "req_id", None)
++        if req_id is not None:
++            seen = self._req_hit_keys.get(req_id)
++            if seen is None:
++                if len(self._req_hit_keys) >= self._req_hit_keys_max:
++                    self._req_hit_keys.pop(next(iter(self._req_hit_keys)))
++                seen = self._req_hit_keys[req_id] = set()
++            if key in seen:
++                return
++            seen.add(key)
++        now = time.time()
++        st = self._hit_stat.get(key)
++        if st is None:
++            if len(self._hit_stat) >= self._hit_stat_max:
++                self._hit_stat.pop(next(iter(self._hit_stat)))
++            self._hit_stat[key] = [1.0, now, now]
++        else:
++            st[0] = st[0] * 0.5 ** ((now - st[1]) / self._pin_half_life_s) + 1.0
++            st[1] = now
++            st[2] = now
++
++    def _load_hit_stat(self) -> None:
++        """Restore the hit ranking from the previous engine run."""
++        if not self._pin_enabled:
++            return
++        try:
++            with open(self._pin_stat_file, "r") as f:
++                raw = json.load(f)
++        except (OSError, ValueError):
++            return
++        for k, v in raw.items():
++            try:
++                h, g = k.rsplit(":", 1)
++                key = make_offload_key(bytes.fromhex(h), int(g))
++                self._hit_stat[key] = [float(v[0]), float(v[1]), float(v[2])]
++            except Exception:
++                continue
++        logger.info("KV_PIN_LOAD grp=%s n=%d", self._group_idx, len(self._hit_stat))
++
++    def _save_hit_stat(self, now: float) -> None:
++        raw = {}
++        for key, st in self._hit_stat.items():
++            if now - st[2] > self._pin_max_age_s:
++                continue
++            raw["%s:%d" % (get_offload_block_hash(key).hex(),
++                           get_offload_group_idx(key))] = [
++                round(st[0], 4), round(st[1], 3), round(st[2], 3)
++            ]
++        tmp = self._pin_stat_file + ".tmp"
++        with open(tmp, "w") as f:
++            json.dump(raw, f)
++        os.replace(tmp, self._pin_stat_file)
++
++    def _maybe_write_pin_list(self) -> None:
++        """Periodically publish the keep-list for the disk evictor."""
++        if not self._pin_enabled or not self.secondary_tiers:
++            return
++        now = time.time()
++        if now - self._last_pin_write < self._pin_interval_s:
++            return
++        self._last_pin_write = now
++        try:
++            self._write_pin_list(now)
++        except Exception as exc:  # bookkeeping must never break the engine
++            logger.info("KV_PIN_ERR %s", exc)
++
++    def _write_pin_list(self, now: float) -> None:
++        tier = self.secondary_tiers[0]
++        fm = getattr(tier, "file_mapper", None)
++        if fm is None:
++            return
++
++        dead = [k for k, st in self._hit_stat.items()
++                if now - st[2] > self._pin_max_age_s]
++        for k in dead:
++            self._hit_stat.pop(k, None)
++
++        half = self._pin_half_life_s
++        rows: list[tuple[float, float, str, int]] = []
++        seen_hash: set[str] = set()
++        for key, st in self._hit_stat.items():
++            age = now - st[2]
++            h = get_offload_block_hash(key).hex()
++            if h in seen_hash:
++                continue
++            seen_hash.add(h)
++            score = st[0] * 0.5 ** ((now - st[1]) / half)
++            try:
++                size = os.stat(fm.get_file_name(key)).st_size
++            except OSError:
++                continue  # not on disk (never written, or already evicted)
++            rows.append((score, age, h, size))
++        rows.sort(key=lambda r: r[0], reverse=True)
++
++        keep: set[str] = set()
++        grace_n = 0
++        cand: list[tuple[float, str, int]] = []
++        for score, age, h, size in rows:
++            if age <= self._pin_grace_s:
++                keep.add(h)
++                grace_n += 1
++            else:
++                cand.append((score, h, size))
++
++        pin_n = 0
++        pin_bytes = 0
++        i = 0
++        while i < len(cand):
++            # take a whole equal-score group so a prefix chain is never split
++            j = i + 1
++            s = cand[i][0]
++            while j < len(cand) and cand[j][0] == s:
++                j += 1
++            gsize = sum(r[2] for r in cand[i:j])
++            if pin_bytes + gsize > self._pin_budget_bytes:
++                break
++            pin_bytes += gsize
++            pin_n += j - i
++            keep.update(r[1] for r in cand[i:j])
++            i = j
++
++        tmp = self._pin_file + ".tmp"
++        with open(tmp, "w") as f:
++            f.write(
++                "# kv pin list ts=%s grace=%d pinned=%d pinned_gb=%.2f total=%d\n"
++                % (time.strftime("%Y-%m-%dT%H:%M:%S"), grace_n, pin_n,
++                   pin_bytes / 2**30, len(keep))
++            )
++            for h in sorted(keep):
++                f.write(h + "\n")
++        os.replace(tmp, self._pin_file)
++
++        self._save_hit_stat(now)
++
++        if keep != self._pin_last_set:
++            self._pin_last_set = keep
++            logger.info("KV_PIN grp=%s grace=%d pinned=%d pinned_gb=%.2f total=%d",
++                        self._group_idx, grace_n, pin_n, pin_bytes / 2**30, len(keep))
++
+     def _flush_pending_promotions(self) -> None:
+         """Submit one batched submit_load() per (tier, request).
+ 
+@@ -505,13 +816,35 @@
+             # If GPU→Primary transfer failed, don't cascade to secondary tiers
+             return
+ 
++        if self._admit_min_hits > 0:
++            # Write admission (patch, 2026-12-16): attention blocks are
++            # persisted to the secondary tiers only after they have been
++            # looked up and reused from the primary tier — see
++            # _note_primary_hit() / _flush_pending_cascade().
++            # v4 (2026-12-17): Mamba state pages (group_idx >= _state_group_min)
++            # always cascade. Without the junction state in the secondary tiers
++            # the sparse groups return 0 hits and the whole external lookup is
++            # vetoed, so attention blocks already on disk can never be used.
++            # Set VLLM_KV_TIER_ADMIT_HITS=0 to restore the stock behaviour
++            # (cascade every evicted block to all secondary tiers).
++            keys = [
++                k for k in keys if get_offload_group_idx(k) >= self._state_group_min
++            ]
++            if not keys:
++                return
++
+         # Step 2: Cascade to ALL secondary tiers
+         # For each secondary tier, call primary.prepare_read() to get the
+         # LoadStoreSpec AND to increment ref_cnt (protecting blocks from
+         # eviction during the async transfer). One prepare_read() call per
+         # secondary tier.
+         for tier in self.secondary_tiers:
+-            primary_blocks_spec = self.primary_tier.prepare_read(keys, req_context)
++            tier_keys = [k for k in keys if tier.lookup(k, req_context) is not True]
++            if not tier_keys:
++                continue
++            primary_blocks_spec = self.primary_tier.prepare_read(
++                tier_keys, req_context
++            )
+ 
+             # Submit async store job: primary→secondary
+             job_id = self._next_job_id()
+@@ -520,13 +853,19 @@
+             assert isinstance(primary_blocks_spec, CPULoadStoreSpec)
+             job_metadata = JobMetadata(
+                 job_id=job_id,
+-                keys=keys,
++                keys=tier_keys,
+                 block_ids=primary_blocks_spec.block_ids,
+                 is_promotion=False,
+                 req_context=req_context,
+             )
+             self._transfer_jobs[job_id] = job_metadata
+ 
++            logger.info(
++                "KV_STATE_CASCADE tier=%s keys=%d groups=%s",
++                type(tier).__name__,
++                len(tier_keys),
++                sorted({get_offload_group_idx(k) for k in tier_keys}),
++            )
+             tier.submit_store(job_metadata)
+ 
+         # Note: The async transfers are now in flight. Their completion is
+@@ -556,6 +895,7 @@
+         for tier in self.secondary_tiers:
+             tier.on_request_finished(req_context)
+         self._request_level_tiers.pop(req_context.req_id, None)
++        self._req_hit_keys.pop(req_context.req_id, None)
+ 
+     def take_events(self) -> Iterable[OffloadingEvent]:
+         """
+@@ -579,6 +919,8 @@
+         self._maybe_process_finished_jobs()
+ 
+         self._flush_pending_promotions()
++        self._flush_pending_cascade()
++        self._maybe_write_pin_list()
+ 
+         # Reset the per-step gate so next step's first call does real work.
+         self._processed_jobs_this_step = False
